@@ -1,0 +1,9 @@
+import torch
+
+MODEL_PATH = "./models/CogVideoX-2b"
+DTYPE = torch.float16
+NUM_FRAMES = 49
+HEIGHT = 480
+WIDTH = 720
+NUM_INFERENCE_STEPS = 10
+GUIDANCE_SCALE = 6.0
