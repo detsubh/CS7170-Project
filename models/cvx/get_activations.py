@@ -3,22 +3,19 @@
 """
 CogVideoX-2B inference with intermediate activation extraction.
 
-Accepts every argument of run.py, plus the activation-specific options
---features_dir, --layers, and --max_invocations.
+Inference settings are read from the same YAML config as run.py
+(inference_args.yaml by default). Activation settings (features_dir, layers,
+max_invocations) are read from act_args.yaml by default.
 
 Example:
 
-    python get_activations.py \
-        --model_path THUDM/CogVideoX-2b \
-        --prompt "A cinematic shot of a red fox running through a snowy forest" \
-        --output_video output.mp4 \
-        --features_dir features \
-        --layers 0,5,10,15,20,25,29 \
-        --num_inference_steps 10
+    python get_activations.py
+    python get_activations.py --config inference_args.yaml --act_config act_args.yaml
 """
 
 import argparse
 from collections import defaultdict
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -27,11 +24,51 @@ import torch
 from run import (
     LOGGER,
     build_arg_parser as build_inference_arg_parser,
+    load_inference_config,
     load_pipeline,
+    load_yaml,
     print_transformer_structure,
     resolve_device_and_dtype,
     run_inference,
 )
+
+
+DEFAULT_ACT_CONFIG_PATH = Path(__file__).with_name("act_args.yaml")
+
+
+@dataclass
+class ActivationConfig:
+    """Activation-extraction settings read from the YAML config."""
+
+    features_dir: str = "./features"
+    layers: List[int] = field(
+        default_factory=lambda: [0, 5, 10, 15, 20, 25, 29]
+    )
+    max_invocations: Optional[int] = None
+
+
+def load_activation_config(config_path: str) -> ActivationConfig:
+    """Build an ActivationConfig from the activations section of the YAML."""
+    settings = load_yaml(config_path).get("activations") or {}
+
+    allowed = {config_field.name for config_field in fields(ActivationConfig)}
+    unknown = sorted(set(settings) - allowed)
+
+    if unknown:
+        raise ValueError(
+            f"Unknown keys in the 'activations' section of {config_path}: "
+            f"{', '.join(unknown)}"
+        )
+
+    config = ActivationConfig(**settings)
+
+    if not isinstance(config.layers, list) or not config.layers:
+        raise ValueError(
+            f"activations.layers in {config_path} must be a non-empty list "
+            "of block indices."
+        )
+
+    return config
 
 
 def get_module_output(output: Any) -> Optional[torch.Tensor]:
@@ -223,7 +260,7 @@ class ActivationRecorder:
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
-    """Extend the inference arguments with activation-extraction options."""
+    """Extend the inference arguments with the activation config path."""
     parser = build_inference_arg_parser()
     parser.description = (
         "Run CogVideoX-2B inference and extract intermediate "
@@ -231,30 +268,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
 
     parser.add_argument(
-        "--features_dir",
+        "--act_config",
         type=str,
-        default="./features",
-        help="Directory where intermediate activations are saved.",
-    )
-
-    parser.add_argument(
-        "--layers",
-        type=str,
-        default="0,5,10,15,20,25,29",
-        help=(
-            "Comma-separated Transformer block indices. "
-            "CogVideoX-2B normally has 30 blocks."
-        ),
-    )
-
-    parser.add_argument(
-        "--max_invocations",
-        type=int,
-        default=None,
-        help=(
-            "Maximum number of activations to save per layer. "
-            "Useful for limiting memory/disk usage."
-        ),
+        default=str(DEFAULT_ACT_CONFIG_PATH),
+        help="Path to the activation-extraction YAML config.",
     )
 
     return parser
@@ -264,34 +281,30 @@ def main():
     parser = build_arg_parser()
     args = parser.parse_args()
 
-    device, dtype = resolve_device_and_dtype(args.dtype)
+    config = load_inference_config(args.config)
+    act_config = load_activation_config(args.act_config)
+    LOGGER.info("Loaded inference config from: %s", args.config)
+    LOGGER.info("Loaded activation config from: %s", args.act_config)
 
-    layer_ids = [
-        int(layer.strip())
-        for layer in args.layers.split(",")
-        if layer.strip()
-    ]
-
-    if not layer_ids:
-        raise ValueError("At least one layer must be specified with --layers.")
+    device, dtype = resolve_device_and_dtype(config.dtype)
 
     pipe = load_pipeline(
-        model_path=args.model_path,
+        model_path=config.model_path,
         dtype=dtype,
         device=device,
-        local_files_only=args.local_files_only,
-        cpu_offload=not args.no_cpu_offload,
+        local_files_only=config.local_files_only,
+        cpu_offload=config.cpu_offload,
     )
 
-    if args.print_model_structure:
+    if config.print_model_structure:
         print_transformer_structure(pipe)
 
     recorder = ActivationRecorder(
         transformer=pipe.transformer,
-        layer_ids=layer_ids,
-        features_dir=args.features_dir,
+        layer_ids=act_config.layers,
+        features_dir=act_config.features_dir,
         save_dtype=dtype,
-        max_invocations=args.max_invocations,
+        max_invocations=act_config.max_invocations,
     )
 
     recorder.register()
@@ -299,16 +312,16 @@ def main():
     try:
         run_inference(
             pipe=pipe,
-            prompt=args.prompt,
-            output_video=args.output_video,
+            prompt=config.prompt,
+            output_video=config.output_video,
             device=device,
-            num_frames=args.num_frames,
-            height=args.height,
-            width=args.width,
-            num_inference_steps=args.num_inference_steps,
-            guidance_scale=args.guidance_scale,
-            seed=args.seed,
-            fps=args.fps,
+            num_frames=config.num_frames,
+            height=config.height,
+            width=config.width,
+            num_inference_steps=config.num_inference_steps,
+            guidance_scale=config.guidance_scale,
+            seed=config.seed,
+            fps=config.fps,
         )
     finally:
         recorder.remove()

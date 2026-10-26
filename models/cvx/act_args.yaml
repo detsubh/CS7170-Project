@@ -1,0 +1,7 @@
+activations:
+  # Directory where intermediate activations are saved.
+  features_dir: ./features
+  # Transformer block indices. CogVideoX-2B normally has 30 blocks.
+  layers: [0, 5, 10, 15, 20, 25, 29]
+  # Maximum number of activations to save per layer; null saves all.
+  max_invocations: null

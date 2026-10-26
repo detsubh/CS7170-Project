@@ -3,21 +3,11 @@
 """
 CogVideoX-2B local inference.
 
-Example:
+All settings are read from a YAML config (inference_args.yaml next to this
+script by default):
 
-    python run.py \
-        --model_path THUDM/CogVideoX-2b \
-        --prompt "A cinematic shot of a red fox running through a snowy forest" \
-        --output_video output.mp4 \
-        --num_inference_steps 10
-
-For a previously downloaded local model:
-
-    python run.py \
-        --model_path ./models/CogVideoX-2b \
-        --prompt "A robot walking through Tokyo at night" \
-        --local_files_only \
-        --no_cpu_offload
+    python run.py
+    python run.py --config inference_args.yaml
 
 To also extract intermediate Transformer activations, use get_activations.py.
 
@@ -31,10 +21,12 @@ Recommended CogVideoX-2B settings:
 
 import argparse
 import logging
+from dataclasses import dataclass, fields
 from pathlib import Path
-from typing import Tuple
+from typing import Any, Dict, Tuple
 
 import torch
+import yaml
 from diffusers import CogVideoXPipeline
 from diffusers.utils import export_to_video
 
@@ -45,6 +37,78 @@ logging.basicConfig(
 )
 
 LOGGER = logging.getLogger("cogvideox")
+
+DEFAULT_CONFIG_PATH = Path(__file__).with_name("inference_args.yaml")
+
+
+@dataclass
+class InferenceConfig:
+    """Inference settings read from the YAML config."""
+
+    prompt: str
+    output_video: str = "./output.mp4"
+    model_path: str = "THUDM/CogVideoX-2b"
+    dtype: str = "float16"
+    num_frames: int = 49
+    height: int = 480
+    width: int = 720
+    num_inference_steps: int = 50
+    guidance_scale: float = 6.0
+    seed: int = 42
+    fps: int = 8
+    local_files_only: bool = False
+    cpu_offload: bool = True
+    print_model_structure: bool = False
+
+
+def load_yaml(config_path: str) -> Dict[str, Any]:
+    """Read a YAML file whose top level is a mapping."""
+    with open(config_path, "r", encoding="utf-8") as file:
+        data = yaml.safe_load(file)
+
+    if data is None:
+        return {}
+
+    if not isinstance(data, dict):
+        raise ValueError(f"{config_path} must contain a YAML mapping.")
+
+    return data
+
+
+def load_inference_config(config_path: str) -> InferenceConfig:
+    """
+    Build an InferenceConfig from the YAML config.
+
+    The prompt comes from pipeline.input.prompt, the output video path from
+    pipeline.output.result_path, and everything else from the inference
+    section. Keys missing from the inference section keep their defaults.
+    """
+    data = load_yaml(config_path)
+
+    pipeline = data.get("pipeline") or {}
+    inputs = pipeline.get("input") or {}
+    outputs = pipeline.get("output") or {}
+    settings = dict(data.get("inference") or {})
+
+    allowed = {field.name for field in fields(InferenceConfig)}
+    allowed -= {"prompt", "output_video"}
+    unknown = sorted(set(settings) - allowed)
+
+    if unknown:
+        raise ValueError(
+            f"Unknown keys in the 'inference' section of {config_path}: "
+            f"{', '.join(unknown)}"
+        )
+
+    prompt = inputs.get("prompt")
+
+    if not prompt:
+        raise ValueError(f"pipeline.input.prompt must be set in {config_path}.")
+
+    if outputs.get("result_path"):
+        settings["output_video"] = outputs["result_path"]
+
+    return InferenceConfig(prompt=prompt, **settings)
 
 
 def parse_dtype(dtype_name: str) -> torch.dtype:
@@ -226,105 +290,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
 
     parser.add_argument(
-        "--model_path",
+        "--config",
         type=str,
-        default="THUDM/CogVideoX-2b",
-        help=(
-            "Hugging Face model ID or local model directory. "
-            "Example: THUDM/CogVideoX-2b or ./models/CogVideoX-2b"
-        ),
-    )
-
-    parser.add_argument(
-        "--prompt",
-        type=str,
-        required=True,
-        help="Text prompt used to generate the video.",
-    )
-
-    parser.add_argument(
-        "--output_video",
-        type=str,
-        default="./output.mp4",
-        help="Path for the generated MP4 video.",
-    )
-
-    parser.add_argument(
-        "--dtype",
-        type=str,
-        default="float16",
-        choices=["float16", "bfloat16", "float32", "fp16", "bf16", "fp32"],
-        help="Inference dtype.",
-    )
-
-    parser.add_argument(
-        "--num_frames",
-        type=int,
-        default=49,
-        help="Number of generated frames. 49 is recommended for CogVideoX-2B.",
-    )
-
-    parser.add_argument(
-        "--height",
-        type=int,
-        default=480,
-        help="Output height. 480 is recommended for CogVideoX-2B.",
-    )
-
-    parser.add_argument(
-        "--width",
-        type=int,
-        default=720,
-        help="Output width. 720 is recommended for CogVideoX-2B.",
-    )
-
-    parser.add_argument(
-        "--num_inference_steps",
-        type=int,
-        default=50,
-        help="Number of diffusion denoising steps.",
-    )
-
-    parser.add_argument(
-        "--guidance_scale",
-        type=float,
-        default=6.0,
-        help="Classifier-free guidance scale.",
-    )
-
-    parser.add_argument(
-        "--seed",
-        type=int,
-        default=42,
-        help="Random seed.",
-    )
-
-    parser.add_argument(
-        "--fps",
-        type=int,
-        default=8,
-        help="Output video frame rate.",
-    )
-
-    parser.add_argument(
-        "--local_files_only",
-        action="store_true",
-        help="Do not access the network; require a local/cached model.",
-    )
-
-    parser.add_argument(
-        "--no_cpu_offload",
-        action="store_true",
-        help=(
-            "Keep the pipeline on the GPU instead of using sequential "
-            "CPU offloading. Requires more VRAM but is faster."
-        ),
-    )
-
-    parser.add_argument(
-        "--print_model_structure",
-        action="store_true",
-        help="Print the Transformer block structure before inference.",
+        default=str(DEFAULT_CONFIG_PATH),
+        help="Path to the inference YAML config.",
     )
 
     return parser
@@ -334,31 +303,34 @@ def main():
     parser = build_arg_parser()
     args = parser.parse_args()
 
-    device, dtype = resolve_device_and_dtype(args.dtype)
+    config = load_inference_config(args.config)
+    LOGGER.info("Loaded inference config from: %s", args.config)
+
+    device, dtype = resolve_device_and_dtype(config.dtype)
 
     pipe = load_pipeline(
-        model_path=args.model_path,
+        model_path=config.model_path,
         dtype=dtype,
         device=device,
-        local_files_only=args.local_files_only,
-        cpu_offload=not args.no_cpu_offload,
+        local_files_only=config.local_files_only,
+        cpu_offload=config.cpu_offload,
     )
 
-    if args.print_model_structure:
+    if config.print_model_structure:
         print_transformer_structure(pipe)
 
     run_inference(
         pipe=pipe,
-        prompt=args.prompt,
-        output_video=args.output_video,
+        prompt=config.prompt,
+        output_video=config.output_video,
         device=device,
-        num_frames=args.num_frames,
-        height=args.height,
-        width=args.width,
-        num_inference_steps=args.num_inference_steps,
-        guidance_scale=args.guidance_scale,
-        seed=args.seed,
-        fps=args.fps,
+        num_frames=config.num_frames,
+        height=config.height,
+        width=config.width,
+        num_inference_steps=config.num_inference_steps,
+        guidance_scale=config.guidance_scale,
+        seed=config.seed,
+        fps=config.fps,
     )
 
     LOGGER.info("Finished successfully.")

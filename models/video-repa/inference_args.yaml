@@ -1,0 +1,41 @@
+pipeline:
+  input:
+    # Text prompt used to generate the video.
+    prompt: "A leather glove catches a hard baseball."
+    # Not used yet: VideoREPA-2B runs text-to-video.
+    video_path: ""
+  output:
+    # Path for the generated MP4 video. Empty means ./output_videorepa.mp4.
+    result_path: "./output_videorepa.mp4"
+
+inference:
+  # Base CogVideoX-2B model (VAE, T5 text encoder, tokenizer, scheduler).
+  # Hugging Face model ID or local directory, e.g. ./ckpt/cogvideox-2b
+  base_model_path: zai-org/CogVideoX-2b
+  # Fine-tuned VideoREPA-2B transformer: Hugging Face model ID or local
+  # directory, plus the subfolder that holds config.json and the weights.
+  #   Hub:                    aHapBean/VideoREPA      + VideoREPA_2B/transformer
+  #   huggingface-cli to dir: ./ckpt/VideoREPA        + VideoREPA_2B/transformer
+  #   README layout:          ./ckpt/cogvideox-2b-infer + transformer
+  transformer_path: aHapBean/VideoREPA
+  transformer_subfolder: VideoREPA_2B/transformer
+  # VideoREPA's original inference uses bfloat16.
+  # float16, bfloat16, or float32 (fp16 / bf16 / fp32 also accepted).
+  dtype: bfloat16
+  # 49 frames at 720 x 480 is what VideoREPA-2B was trained and evaluated with.
+  num_frames: 49
+  height: 480
+  width: 720
+  # Number of diffusion denoising steps.
+  num_inference_steps: 50
+  # Classifier-free guidance scale (dynamic CFG is always on, as in VideoREPA).
+  guidance_scale: 6.0
+  # The VideoREPA paper uses seed 42 for all experiments.
+  seed: 42
+  # Output video frame rate.
+  fps: 8
+  # Do not access the network; require local/cached models.
+  local_files_only: false
+  # Sequential CPU offloading uses less VRAM but is slower.
+  # Set to false to keep the whole pipeline on the GPU.
+  cpu_offload: False
