@@ -1,36 +1,49 @@
 #!/usr/bin/env python3
 
 """
-CogVideoX-2B inference with intermediate activation extraction.
+CogVideoX-2B Transformer activations for a given input video.
 
-Inference settings are read from the same YAML config as run.py
-(inference_args.yaml by default). Activation settings (features_dir, layers,
-max_invocations) are read from act_args.yaml by default.
+The input video is encoded with the CogVideoX VAE, noised to a chosen
+diffusion timestep, and passed once through the Transformer. Outputs of the
+selected Transformer blocks are recorded.
+
+Model settings and the input video path (pipeline.input.video_path) are read
+from inference_args.yaml by default. Activation settings (features_dir,
+layers, timestep, prompt, seed) are read from act_args.yaml by default.
 
 Example:
 
     python get_activations.py
+    python get_activations.py --video_path ./clip.mp4
     python get_activations.py --config inference_args.yaml --act_config act_args.yaml
+
+From Python:
+
+    from get_activations import collect_activations
+
+    result = collect_activations(pipe, video, noise_timestep=500,
+                                 layer_indices=[0, 15, 29])
+    result.activations[15]  # (batch, tokens, 1920)
 """
 
 import argparse
-from collections import defaultdict
 from dataclasses import dataclass, field, fields
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import torch
 
-from run import (
+from diffusion import add_noise, encode_text, encode_video, get_rotary_emb
+from inference import build_arg_parser as build_inference_arg_parser
+from utils import (
     LOGGER,
-    build_arg_parser as build_inference_arg_parser,
+    load_config_pipeline,
     load_inference_config,
-    load_pipeline,
     load_yaml,
+    make_generator,
     print_transformer_structure,
-    resolve_device_and_dtype,
-    run_inference,
 )
+from video_processing import load_video_tensor, preprocess_video
 
 
 DEFAULT_ACT_CONFIG_PATH = Path(__file__).with_name("act_args.yaml")
@@ -44,7 +57,9 @@ class ActivationConfig:
     layers: List[int] = field(
         default_factory=lambda: [0, 5, 10, 15, 20, 25, 29]
     )
-    max_invocations: Optional[int] = None
+    timestep: Union[int, List[int]] = 500
+    prompt: str = ""
+    seed: int = 42
 
 
 def load_activation_config(config_path: str) -> ActivationConfig:
@@ -68,6 +83,9 @@ def load_activation_config(config_path: str) -> ActivationConfig:
             "of block indices."
         )
 
+    if config.prompt is None:
+        config.prompt = ""
+
     return config
 
 
@@ -76,7 +94,8 @@ def get_module_output(output: Any) -> Optional[torch.Tensor]:
     Extract a tensor from a module output.
 
     Transformer blocks can return a tensor, tuple, or another structured
-    output depending on the Diffusers version.
+    output depending on the Diffusers version. CogVideoX blocks return
+    (hidden_states, encoder_hidden_states), so this picks the video tokens.
     """
     if torch.is_tensor(output):
         return output
@@ -100,69 +119,44 @@ def get_module_output(output: Any) -> Optional[torch.Tensor]:
     return None
 
 
+class _StopForward(Exception):
+    """Raised after the deepest requested block to skip the remaining ones."""
+
+
 class ActivationRecorder:
     """
-    Records outputs from selected Transformer blocks.
+    Records outputs from selected Transformer blocks for one forward pass.
 
-    Activations are moved to CPU immediately after each forward pass to avoid
-    keeping GPU memory occupied.
+    Activations are moved to CPU immediately to avoid keeping GPU memory
+    occupied. After the deepest selected block runs, _StopForward is raised
+    so later blocks and the output head are skipped.
 
-    Saved structure for each layer:
+    Use as a context manager so hooks are always removed:
 
-        {
-            "layer_id": int,
-            "module_name": str,
-            "records": [
-                {
-                    "invocation": int,
-                    "shape": tuple,
-                    "dtype": str,
-                    "activation": torch.Tensor,
-                },
-                ...
-            ],
-        }
-
-    Each invocation normally corresponds to a Transformer execution during
-    the diffusion denoising loop. Classifier-free guidance or implementation
-    details may cause more than one invocation per denoising step.
+        with ActivationRecorder(transformer, [0, 15]) as recorder:
+            ...
+        recorder.activations[15]
     """
 
     def __init__(
         self,
         transformer: torch.nn.Module,
         layer_ids: List[int],
-        features_dir: str,
-        save_dtype: torch.dtype = torch.float16,
-        max_invocations: Optional[int] = None,
+        save_dtype: Optional[torch.dtype] = None,
     ):
         self.transformer = transformer
-        self.layer_ids = layer_ids
-        self.features_dir = Path(features_dir)
-        self.features_dir.mkdir(parents=True, exist_ok=True)
-
+        self.layer_ids = sorted(set(layer_ids))
         self.save_dtype = save_dtype
-        self.max_invocations = max_invocations
 
-        self.records: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
-        self.invocation_counts: Dict[int, int] = defaultdict(int)
+        self.activations: Dict[int, torch.Tensor] = {}
         self.hooks = []
 
-    def _make_hook(self, layer_id: int, module_name: str):
+    def _make_hook(self, layer_id: int, stop_after: bool):
         def hook(
             module: torch.nn.Module,
             inputs: tuple,
             output: Any,
         ):
-            invocation = self.invocation_counts[layer_id]
-            self.invocation_counts[layer_id] += 1
-
-            if (
-                self.max_invocations is not None
-                and invocation >= self.max_invocations
-            ):
-                return
-
             activation = get_module_output(output)
 
             if activation is None:
@@ -171,31 +165,24 @@ class ActivationRecorder:
                     layer_id,
                     type(output),
                 )
-                return
+            else:
+                # Detach from the computation graph and move off the GPU.
+                activation = activation.detach()
 
-            # Detach from the computation graph and move off the GPU.
-            activation = activation.detach()
+                if self.save_dtype is not None and activation.is_floating_point():
+                    activation = activation.to(self.save_dtype)
 
-            if self.save_dtype is not None and activation.is_floating_point():
-                activation = activation.to(self.save_dtype)
+                self.activations[layer_id] = activation.cpu().contiguous()
 
-            activation = activation.cpu().contiguous()
+                # Debug: this runs on every forward pass.
+                LOGGER.debug(
+                    "Captured layer=%d shape=%s",
+                    layer_id,
+                    tuple(activation.shape),
+                )
 
-            record = {
-                "invocation": invocation,
-                "shape": tuple(activation.shape),
-                "dtype": str(activation.dtype),
-                "activation": activation,
-            }
-
-            self.records[layer_id].append(record)
-
-            LOGGER.info(
-                "Captured layer=%d invocation=%d shape=%s",
-                layer_id,
-                invocation,
-                tuple(activation.shape),
-            )
+            if stop_after:
+                raise _StopForward
 
         return hook
 
@@ -208,6 +195,7 @@ class ActivationRecorder:
             )
 
         blocks = self.transformer.transformer_blocks
+        last_layer_id = self.layer_ids[-1]
 
         for layer_id in self.layer_ids:
             if layer_id < 0 or layer_id >= len(blocks):
@@ -216,17 +204,17 @@ class ActivationRecorder:
                     f"The transformer has {len(blocks)} blocks."
                 )
 
+        for layer_id in self.layer_ids:
             module = blocks[layer_id]
-            module_name = f"transformer_blocks.{layer_id}"
 
             hook = module.register_forward_hook(
-                self._make_hook(layer_id, module_name)
+                self._make_hook(layer_id, stop_after=layer_id == last_layer_id)
             )
             self.hooks.append(hook)
 
-            LOGGER.info(
-                "Registered activation hook on %s (%s)",
-                module_name,
+            LOGGER.debug(
+                "Registered activation hook on transformer_blocks.%d (%s)",
+                layer_id,
                 type(module).__name__,
             )
 
@@ -237,34 +225,181 @@ class ActivationRecorder:
 
         self.hooks.clear()
 
-    def save(self):
-        """Save one .pt file per selected Transformer layer."""
-        for layer_id in self.layer_ids:
-            output_path = self.features_dir / f"layer_{layer_id:02d}.pt"
+    def __enter__(self) -> "ActivationRecorder":
+        self.register()
+        return self
 
-            payload = {
-                "layer_id": layer_id,
-                "module_name": f"transformer_blocks.{layer_id}",
-                "num_records": len(self.records[layer_id]),
-                "records": self.records[layer_id],
-            }
+    def __exit__(self, exc_type, exc_value, traceback) -> bool:
+        self.remove()
+        # Swallow only the early-exit signal.
+        return exc_type is _StopForward
 
-            torch.save(payload, output_path)
 
-            LOGGER.info(
-                "Saved %d activations for layer %d to %s",
-                len(self.records[layer_id]),
-                layer_id,
-                output_path,
+@dataclass
+class ActivationResult:
+    """Activations from one noised forward pass."""
+
+    # layer index -> (batch, tokens, hidden_dim) video-token hidden states
+    activations: Dict[int, torch.Tensor]
+    # (latent_frames, patch_rows, patch_cols); tokens = product of these
+    token_grid: Tuple[int, int, int]
+    # (batch,) diffusion timestep used for each video
+    timesteps: torch.Tensor
+
+
+def collect_activations(
+    pipe,
+    raw_rgb_video: torch.Tensor,
+    noise_timestep: Union[int, Sequence[int], torch.Tensor],
+    layer_indices: List[int],
+    prompt: str = "",
+    height: int = 480,
+    width: int = 720,
+    generator: Optional[torch.Generator] = None,
+    save_dtype: Optional[torch.dtype] = None,
+) -> ActivationResult:
+    """
+    Collect Transformer block activations for a real video at a timestep.
+
+    The video is encoded with the CogVideoX VAE, noised to noise_timestep
+    with the pipeline's scheduler, and passed once through the Transformer.
+
+    Args:
+        pipe: A loaded CogVideoXPipeline.
+        raw_rgb_video: (batch, frames, 3, H, W) tensor, uint8 in [0, 255] or
+            float in [0, 1]. frames must be 4k + 1 (e.g. 49).
+        noise_timestep: Diffusion timestep in [0, 1000), shared by the batch
+            or given per video. 0 is clean, 999 is pure noise.
+        layer_indices: Transformer block indices to record.
+        prompt: Text conditioning. "" uses the unconditional embedding.
+        height, width: Resolution the video is resized to before encoding.
+        generator: Seeds VAE latent sampling and the injected noise.
+        save_dtype: dtype for stored activations; None keeps the model dtype.
+    """
+    with torch.inference_mode():
+        video = preprocess_video(raw_rgb_video, height=height, width=width)
+        latents = encode_video(pipe, video, generator=generator)
+        LOGGER.debug("VAE latents shape: %s", tuple(latents.shape))
+
+        noisy_latents, _, timesteps = add_noise(
+            pipe.scheduler, latents, noise_timestep, generator=generator
+        )
+        LOGGER.debug("Noised latents to timesteps %s", timesteps.tolist())
+
+        prompt_embeds = encode_text(
+            pipe,
+            prompt,
+            batch_size=latents.shape[0],
+            device=pipe._execution_device,
+            dtype=pipe.transformer.dtype,
+        )
+
+        return collect_latent_activations(
+            pipe,
+            noisy_latents,
+            timesteps,
+            layer_indices,
+            prompt_embeds,
+            height=height,
+            width=width,
+            save_dtype=save_dtype,
+        )
+
+
+def collect_latent_activations(
+    pipe,
+    noisy_latents: torch.Tensor,
+    timesteps: torch.Tensor,
+    layer_indices: List[int],
+    prompt_embeds: torch.Tensor,
+    height: int = 480,
+    width: int = 720,
+    save_dtype: Optional[torch.dtype] = None,
+) -> ActivationResult:
+    """
+    Collect Transformer block activations for already-noised latents.
+
+    Args:
+        noisy_latents: (batch, latent_frames, channels, H / 8, W / 8) latents,
+            e.g. from diffusion.add_noise.
+        timesteps: (batch,) timesteps the latents were noised to.
+        prompt_embeds: (batch, 226, 4096) text embeddings from encode_text.
+        height, width: Pixel resolution the latents were encoded from.
+    """
+    transformer = pipe.transformer
+    device = pipe._execution_device
+    latent_frames = noisy_latents.shape[1]
+
+    with torch.inference_mode():
+        image_rotary_emb = get_rotary_emb(
+            pipe, height, width, latent_frames, device
+        )
+
+        with ActivationRecorder(
+            transformer, layer_indices, save_dtype=save_dtype
+        ) as recorder:
+            transformer(
+                hidden_states=noisy_latents.to(device, transformer.dtype),
+                encoder_hidden_states=prompt_embeds,
+                timestep=timesteps.to(device),
+                image_rotary_emb=image_rotary_emb,
+                return_dict=False,
             )
+
+    patch_size = transformer.config.patch_size
+    patch_size_t = getattr(transformer.config, "patch_size_t", None) or 1
+    token_grid = (
+        latent_frames // patch_size_t,
+        noisy_latents.shape[-2] // patch_size,
+        noisy_latents.shape[-1] // patch_size,
+    )
+
+    return ActivationResult(
+        activations=recorder.activations,
+        token_grid=token_grid,
+        timesteps=timesteps.cpu(),
+    )
+
+
+def save_activations(
+    result: ActivationResult,
+    features_dir: str,
+    metadata: Optional[Dict[str, Any]] = None,
+):
+    """Save one .pt file per recorded Transformer layer."""
+    features_dir = Path(features_dir)
+    features_dir.mkdir(parents=True, exist_ok=True)
+
+    for layer_id, activation in sorted(result.activations.items()):
+        output_path = features_dir / f"layer_{layer_id:02d}.pt"
+
+        payload = {
+            "layer_id": layer_id,
+            "module_name": f"transformer_blocks.{layer_id}",
+            "timestep": result.timesteps.tolist(),
+            "token_grid": result.token_grid,
+            "shape": tuple(activation.shape),
+            "dtype": str(activation.dtype),
+            "activation": activation,
+            **(metadata or {}),
+        }
+
+        torch.save(payload, output_path)
+
+        LOGGER.info(
+            "Saved layer %d activation %s to %s",
+            layer_id,
+            tuple(activation.shape),
+            output_path,
+        )
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
-    """Extend the inference arguments with the activation config path."""
+    """Extend the inference arguments with activation options."""
     parser = build_inference_arg_parser()
     parser.description = (
-        "Run CogVideoX-2B inference and extract intermediate "
-        "Transformer activations."
+        "Encode a video with CogVideoX-2B, noise it to a timestep, and "
+        "extract intermediate Transformer activations."
     )
 
     parser.add_argument(
@@ -272,6 +407,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=str,
         default=str(DEFAULT_ACT_CONFIG_PATH),
         help="Path to the activation-extraction YAML config.",
+    )
+
+    parser.add_argument(
+        "--video_path",
+        type=str,
+        default=None,
+        help="Input video. Overrides pipeline.input.video_path in --config.",
     )
 
     return parser
@@ -286,46 +428,40 @@ def main():
     LOGGER.info("Loaded inference config from: %s", args.config)
     LOGGER.info("Loaded activation config from: %s", args.act_config)
 
-    device, dtype = resolve_device_and_dtype(config.dtype)
+    video_path = args.video_path or config.video_path
 
-    pipe = load_pipeline(
-        model_path=config.model_path,
-        dtype=dtype,
-        device=device,
-        local_files_only=config.local_files_only,
-        cpu_offload=config.cpu_offload,
-    )
+    if not video_path:
+        raise ValueError(
+            "No input video. Set pipeline.input.video_path in "
+            f"{args.config} or pass --video_path."
+        )
+
+    pipe, device, dtype = load_config_pipeline(config)
 
     if config.print_model_structure:
         print_transformer_structure(pipe)
 
-    recorder = ActivationRecorder(
-        transformer=pipe.transformer,
-        layer_ids=act_config.layers,
-        features_dir=act_config.features_dir,
+    video = load_video_tensor(video_path, num_frames=config.num_frames)
+
+    generator = make_generator(device, act_config.seed)
+
+    result = collect_activations(
+        pipe=pipe,
+        raw_rgb_video=video,
+        noise_timestep=act_config.timestep,
+        layer_indices=act_config.layers,
+        prompt=act_config.prompt,
+        height=config.height,
+        width=config.width,
+        generator=generator,
         save_dtype=dtype,
-        max_invocations=act_config.max_invocations,
     )
 
-    recorder.register()
-
-    try:
-        run_inference(
-            pipe=pipe,
-            prompt=config.prompt,
-            output_video=config.output_video,
-            device=device,
-            num_frames=config.num_frames,
-            height=config.height,
-            width=config.width,
-            num_inference_steps=config.num_inference_steps,
-            guidance_scale=config.guidance_scale,
-            seed=config.seed,
-            fps=config.fps,
-        )
-    finally:
-        recorder.remove()
-        recorder.save()
+    save_activations(
+        result,
+        act_config.features_dir,
+        metadata={"prompt": act_config.prompt, "video_path": video_path},
+    )
 
     LOGGER.info("Finished successfully.")
 

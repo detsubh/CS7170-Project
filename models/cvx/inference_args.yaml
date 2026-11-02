@@ -2,13 +2,14 @@ pipeline:
   input:
     # Text prompt used to generate the video.
     prompt: >
-      "A panda, dressed in a small, red jacket and a tiny hat, sits on a wooden stool in a serene bamboo forest. 
+      A panda, dressed in a small, red jacket and a tiny hat, sits on a wooden stool in a serene bamboo forest. 
       The panda's fluffy paws strum a miniature acoustic guitar, producing soft, melodic tunes. Nearby, a few other
       pandas gather, watching curiously and some clapping in rhythm. Sunlight filters through the tall bamboo,
       casting a gentle glow on the scene. The panda's face is expressive, showing concentration and joy as it plays.
       The background includes a small, flowing stream and vibrant green foliage, enhancing the peaceful and magical
-      atmosphere of this unique musical performance."
-    # Not used yet: CogVideoX-2B runs text-to-video.
+      atmosphere of this unique musical performance.
+    # Input video for get_activations.py (ignored by inference.py, which
+    # runs text-to-video). Can be overridden with --video_path.
     video_path: ""
   output:
     # Path for the generated MP4 video. Empty means ./output.mp4.
@@ -25,11 +26,11 @@ inference:
   height: 480
   width: 720
   num_inference_steps: 50
-  guidance_scale: 6.0
+  guidance_scale: 1.0
   seed: 42
   fps: 8
   # Do not access the network; require a local/cached model.
-  local_files_only: false
+  local_files_only: True
   # Sequential CPU offloading uses less VRAM but is slower.
   # Set to false to keep the whole pipeline on the GPU.
   cpu_offload: False

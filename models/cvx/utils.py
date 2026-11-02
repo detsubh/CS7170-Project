@@ -1,25 +1,10 @@
 #!/usr/bin/env python3
 
 """
-CogVideoX-2B local inference.
-
-All settings are read from a YAML config (inference_args.yaml next to this
-script by default):
-
-    python run.py
-    python run.py --config inference_args.yaml
-
-To also extract intermediate Transformer activations, use get_activations.py.
-
-Recommended CogVideoX-2B settings:
-
-    dtype: float16
-    resolution: 720 x 480
-    number of frames: 49
-    number of inference steps: 50 for normal generation
+Shared helpers for the CogVideoX scripts: logging, YAML config loading,
+device and dtype selection, pipeline loading, and seeded generators.
 """
 
-import argparse
 import logging
 from dataclasses import dataclass, fields
 from pathlib import Path
@@ -28,7 +13,6 @@ from typing import Any, Dict, Tuple
 import torch
 import yaml
 from diffusers import CogVideoXPipeline
-from diffusers.utils import export_to_video
 
 
 logging.basicConfig(
@@ -47,6 +31,7 @@ class InferenceConfig:
 
     prompt: str
     output_video: str = "./output.mp4"
+    video_path: str = ""
     model_path: str = "THUDM/CogVideoX-2b"
     dtype: str = "float16"
     num_frames: int = 49
@@ -79,7 +64,8 @@ def load_inference_config(config_path: str) -> InferenceConfig:
     """
     Build an InferenceConfig from the YAML config.
 
-    The prompt comes from pipeline.input.prompt, the output video path from
+    The prompt comes from pipeline.input.prompt, the input video path from
+    pipeline.input.video_path, the output video path from
     pipeline.output.result_path, and everything else from the inference
     section. Keys missing from the inference section keep their defaults.
     """
@@ -91,7 +77,7 @@ def load_inference_config(config_path: str) -> InferenceConfig:
     settings = dict(data.get("inference") or {})
 
     allowed = {field.name for field in fields(InferenceConfig)}
-    allowed -= {"prompt", "output_video"}
+    allowed -= {"prompt", "output_video", "video_path"}
     unknown = sorted(set(settings) - allowed)
 
     if unknown:
@@ -107,6 +93,9 @@ def load_inference_config(config_path: str) -> InferenceConfig:
 
     if outputs.get("result_path"):
         settings["output_video"] = outputs["result_path"]
+
+    if inputs.get("video_path"):
+        settings["video_path"] = inputs["video_path"]
 
     return InferenceConfig(prompt=prompt, **settings)
 
@@ -159,6 +148,15 @@ def resolve_device_and_dtype(dtype_name: str) -> Tuple[str, torch.dtype]:
         dtype = torch.float32
 
     return device, dtype
+
+
+def make_generator(device: str, seed: int) -> torch.Generator:
+    """
+    Create a seeded generator. It lives on CUDA whenever the pipeline does,
+    otherwise on CPU.
+    """
+    generator_device = "cuda" if device == "cuda" else "cpu"
+    return torch.Generator(device=generator_device).manual_seed(seed)
 
 
 def print_transformer_structure(pipe: CogVideoXPipeline):
@@ -230,82 +228,13 @@ def load_pipeline(
     return pipe
 
 
-def run_inference(
-    pipe: CogVideoXPipeline,
-    prompt: str,
-    output_video: str,
-    device: str,
-    num_frames: int,
-    height: int,
-    width: int,
-    num_inference_steps: int,
-    guidance_scale: float,
-    seed: int,
-    fps: int,
-):
-    """Run CogVideoX text-to-video inference and save the output video."""
-    LOGGER.info("Prompt: %s", prompt)
-    LOGGER.info(
-        "Generation settings: frames=%d, height=%d, width=%d, steps=%d",
-        num_frames,
-        height,
-        width,
-        num_inference_steps,
-    )
-
-    # The generator should be created on the same device as the pipeline
-    # whenever CUDA is being used.
-    generator_device = "cuda" if device == "cuda" else "cpu"
-    generator = torch.Generator(device=generator_device).manual_seed(seed)
-
-    with torch.inference_mode():
-        result = pipe(
-            prompt=prompt,
-            height=height,
-            width=width,
-            num_frames=num_frames,
-            num_inference_steps=num_inference_steps,
-            guidance_scale=guidance_scale,
-            use_dynamic_cfg=False,
-            generator=generator,
-        )
-
-    frames = result.frames[0]
-
-    output_path = Path(output_video)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-
-    export_to_video(
-        frames,
-        str(output_path),
-        fps=fps,
-    )
-
-    LOGGER.info("Saved generated video to: %s", output_path)
-
-
-def build_arg_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        description="Run CogVideoX-2B text-to-video inference."
-    )
-
-    parser.add_argument(
-        "--config",
-        type=str,
-        default=str(DEFAULT_CONFIG_PATH),
-        help="Path to the inference YAML config.",
-    )
-
-    return parser
-
-
-def main():
-    parser = build_arg_parser()
-    args = parser.parse_args()
-
-    config = load_inference_config(args.config)
-    LOGGER.info("Loaded inference config from: %s", args.config)
-
+def load_config_pipeline(
+    config: InferenceConfig,
+) -> Tuple[CogVideoXPipeline, str, torch.dtype]:
+    """
+    Resolve the device and dtype from an InferenceConfig and load the
+    pipeline it describes. Returns (pipe, device, dtype).
+    """
     device, dtype = resolve_device_and_dtype(config.dtype)
 
     pipe = load_pipeline(
@@ -316,25 +245,4 @@ def main():
         cpu_offload=config.cpu_offload,
     )
 
-    if config.print_model_structure:
-        print_transformer_structure(pipe)
-
-    run_inference(
-        pipe=pipe,
-        prompt=config.prompt,
-        output_video=config.output_video,
-        device=device,
-        num_frames=config.num_frames,
-        height=config.height,
-        width=config.width,
-        num_inference_steps=config.num_inference_steps,
-        guidance_scale=config.guidance_scale,
-        seed=config.seed,
-        fps=config.fps,
-    )
-
-    LOGGER.info("Finished successfully.")
-
-
-if __name__ == "__main__":
-    main()
+    return pipe, device, dtype

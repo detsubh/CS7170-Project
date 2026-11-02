@@ -21,7 +21,7 @@ inference:
   transformer_subfolder: VideoREPA_2B/transformer
   # VideoREPA's original inference uses bfloat16.
   # float16, bfloat16, or float32 (fp16 / bf16 / fp32 also accepted).
-  dtype: bfloat16
+  dtype: float16
   # 49 frames at 720 x 480 is what VideoREPA-2B was trained and evaluated with.
   num_frames: 49
   height: 480
@@ -35,7 +35,7 @@ inference:
   # Output video frame rate.
   fps: 8
   # Do not access the network; require local/cached models.
-  local_files_only: false
+  local_files_only: True
   # Sequential CPU offloading uses less VRAM but is slower.
   # Set to false to keep the whole pipeline on the GPU.
   cpu_offload: False
