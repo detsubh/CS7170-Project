@@ -586,7 +586,7 @@ def main():
         noising_timesteps=[600, 900],
         # Stride for DDIM inversion and for denoising in both round trips.
         # Must divide 1000. Inversion to t takes t / stride steps, e.g.
-        # 300 / 10 = 30 (later timesteps resume from the cached latents).
+        # 600 / 2 = 300 (later timesteps resume from the cached latents).
         ddim_inversion_stride=2,
         output_dir="output/recon_roundtrip",
         layers=[9, 18, 27],

@@ -427,7 +427,7 @@ def main():
         inference_config=str(Path(__file__).with_name("inference_args.yaml")),
         batch_size=2,
         # DataLoader workers that decode and preprocess videos.
-        num_workers=1,
+        num_workers=2,
         # Re-encode every video and replace cache_config.json.
         overwrite=False,
         # Also cache pooled Transformer activations. The settings below are
