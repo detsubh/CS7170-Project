@@ -1,6 +1,6 @@
 pipeline:
   input:
-    # Text prompt used to generate the video.
+    # Text prompt used to generate the video. Sample prompt
     prompt: >
       A panda, dressed in a small, red jacket and a tiny hat, sits on a wooden stool in a serene bamboo forest. 
       The panda's fluffy paws strum a miniature acoustic guitar, producing soft, melodic tunes. Nearby, a few other

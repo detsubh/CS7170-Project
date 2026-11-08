@@ -1,82 +1,82 @@
 #!/usr/bin/env python3
 
 """
-Round-trip experiment for CogVideoX-2B: DDIM inversion vs Gaussian noising
-matched by effective SNR.
+Trajectory accuracy of DDIM inversion methods for CogVideoX.
 
-Each video (paired with its caption by index) is VAE-encoded once. Then, for
-every inversion timestep in noising_timesteps (in increasing order):
+Two modes, selected by `mode` in the `recon` section of args.yaml:
 
-    1. Inverse DDIM: the clean latents are noised to the timestep by
-       inverting DDIM sampling with stride ddim_inversion_stride. Each
-       timestep resumes from the cached latents of the previous one
-       (300 -> 600 -> 900), so one chain serves all. This is deterministic,
-       so seeds are not used. Its noise statistics (nominal SNR, effective
-       SNR, eps_hat; see diffusion.noise_statistics) are logged.
-    2. Matching: the Gaussian timestep whose SNR is closest (in log10) to the
-       inverted latents' effective SNR is selected by sweeping the whole
-       schedule (diffusion.nearest_snr_timestep).
-    3. Gaussian: the clean latents are noised to the matched timestep once
-       per seed, and the same statistics are logged.
+true_traj
+    Builds the reference trajectory for every video (paired with its caption
+    by index): naive DDIM inversion (the z_t ~ z_{t-1} approximation, as in
+    diffusion.add_inverse_DDIM_noise) over every training timestep, from the
+    clean latents at t = 0 to t = num_train_timesteps - 1 (999 for
+    CogVideoX, its pure-noise end). That is 999 steps and 1000 states, the
+    finest grid the schedule allows. The states are saved to
+    <true_trajectory_save_path>/<video_id>.pt.
 
-For every noised latent (one inverse-DDIM latent, one Gaussian latent per
-seed), the script records the selected Transformer block activations at its
-timestep, optionally saves the VAE decoding of the noisy latents
-(save_noised_videos), and optionally denoises it back to a clean video with
-DDIM (reconstruct_videos) and scores the reconstruction.
+approx_traj
+    Runs each inversion method with approx_trajectory_steps steps on a grid
+    from t = 0 to t = 999 whose timesteps are all in the reference, matches
+    states by timestep, and records the relative error
+    ||z_t - z_t_ref|| / ||z_t_ref|| at every grid timestep after t = 0.
+    Methods:
+        gaussian         z_t = sqrt(abar_t) x_0 + sqrt(1 - abar_t) eps with one
+                         fixed-seed eps for all t (0 NFE; off-trajectory by
+                         construction).
+        euler            Naive DDIM inversion, the reference's scheme on a
+                         coarse grid (1 NFE/step).
+        heun             Naive predictor; corrector at the predicted latent
+                         with the next timestep label; the two eps estimates
+                         are averaged and the step redone. No corrector on the
+                         last step (Invisible Hand convention, 2K - 1 NFE).
+        fixed_point_J    J fixed-point iterations per step solving the exact
+                         inverse of the forward DDIM step, started from the
+                         current latent (J NFE/step).
+        ife              Iteration-Free Fixed-Point Estimator (Chen et al.,
+                         arXiv 2512.08547): the network input is estimated from
+                         the previous step's x_0 (1 NFE/step).
+    With reconstruct_videos, every method's terminal latent is denoised with
+    DDIM on the same grid reversed (CFG 1.0), decoded, and scored by PSNR
+    against the input video. A `reference` row does the same from the
+    reference's terminal noise, and a `vae_only` row gives the VAE ceiling.
+    Results go to <approx_trajectory_save_path>/trajectory_errors_K<K>.csv.
 
-Both round trips denoise with the inversion stride. For inverse DDIM the
-denoising grid is the exact reverse of the inversion grid (e.g. 300, 290,
-..., 10). The matched Gaussian timestep is generally not a multiple of the
-stride, so its grid is shifted (e.g. 187, 177, ..., 7) and the last step
-lands on the clean latents. Latents stay in float32 throughout.
-
-Videos are saved as <output_dir>/<video>/{noised,recon}_<tag>_t<timestep>.mp4
-with tag inverse_DDIM or gaussian_seed<seed>, plus recon_vae_only.mp4 (the
-clean latents decoded) as an upper bound on reconstruction quality.
-
-<output_dir>/metrics.csv holds both scenarios. inverse_timestep groups each
-inverse-DDIM timestep with its matched Gaussian rows; timestep is the noise
-timestep actually used. row_type is one of:
-
-    noise_stats: per noised latent; alpha_bar, snr, effective_snr, eps_hat
-        statistics. Gaussian rows also give matched_log10_snr_gap =
-        log10 SNR(gaussian timestep) - log10 effective SNR(inverse DDIM).
-    recon: per round trip; latent_mse (reconstructed vs clean latents) and
-        psnr (decoded reconstruction vs the input video, in dB). One
-        noising_type='vae_only' row per video gives the ceiling.
-    seed_pair: per layer and pair of Gaussian seeds; token-averaged L2 and
-        cosine between the two seeds' activations (see token_similarity).
-    inverse_vs_gaussian: per layer and Gaussian seed; the same metrics
-        between the inverse-DDIM activations and that seed's matched
-        Gaussian activations.
-
-Model settings (including guidance_scale) come from inference_args.yaml; the
-experiment settings are in the config inside main().
+Conventions:
+    * Latents stay float32; only the Transformer input uses the model dtype.
+    * a_t = sqrt(abar_t), s_t = sqrt(1 - abar_t), from the scheduler's
+      alphas_cumprod (CogVideoX's include its SNR shift and zero terminal
+      SNR, so a_999 = 0).
+    * "Naive" steps follow add_inverse_DDIM_noise: the model sees the current
+      latent with the *target* timestep label, and its output is read with
+      the current level's coefficients. Fixed-point, IFE, and DDIM sampling
+      use the matching label for the latent they evaluate.
+    * DDIM sampling here is the scheduler's eta = 0 step written for an
+      explicit grid (the approx grid is not uniformly spaced, so
+      scheduler.step's prev_timestep rule cannot be used).
+    * CFG is fixed at 1.0 (conditional prediction only).
 
     python recon.py
 """
 
 import csv
 import math
-from itertools import combinations
+import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 import torch
-import torch.nn.functional as F
+import yaml
 from diffusers.utils import export_to_video
+from diffusers.utils.torch_utils import randn_tensor
+from tqdm.auto import tqdm
 
 from diffusion import (
-    add_inverse_DDIM_noise,
-    add_noise,
-    denoise,
     encode_text,
     encode_video,
-    nearest_snr_timestep,
+    get_rotary_emb,
     noise_statistics,
+    predict_noise,
 )
-from get_activations import collect_latent_activations
 from utils import (
     LOGGER,
     load_config_pipeline,
@@ -86,92 +86,340 @@ from utils import (
 from video_processing import load_video_tensor, preprocess_video
 
 
-NOISE_STAT_FIELDS = [
-    "alpha_bar",
-    "snr",
-    "log10_snr",
-    "signal_coef",
-    "effective_snr",
-    "log10_effective_snr",
-    "eps_hat_mean",
-    "eps_hat_std",
-    "eps_hat_x0_corr",
-    "eps_hat_spatial_corr",
-    "eps_hat_temporal_corr",
-]
+SAVE_DTYPES = {
+    "float32": torch.float32,
+    "float16": torch.float16,
+    "bfloat16": torch.bfloat16,
+}
 
-METRIC_FIELDS = [
-    "video",
-    # Inverse-DDIM timestep this row belongs to (groups matched rows).
-    "inverse_timestep",
-    # inverse_DDIM, gaussian, vae_only, or inverse_vs_gaussian.
-    "noising_type",
-    # Noise timestep actually used (the matched one for Gaussian rows).
-    "timestep",
-    # noise_stats, recon, seed_pair, or inverse_vs_gaussian; the other row
-    # types' columns stay empty.
-    "row_type",
-    # Gaussian seed; empty for inverse-DDIM and vae_only rows.
-    "seed",
-    # noise_stats rows
-    *NOISE_STAT_FIELDS,
-    "matched_log10_snr_gap",
-    # recon rows
-    "latent_mse",
-    "psnr",
-    # seed_pair and inverse_vs_gaussian rows
-    "layer",
-    "seed_a",
-    "seed_b",
-    "l2_mean",
-    "cosine_mean",
-]
+DEFAULT_METHODS = ["gaussian", "euler", "heun", "fixed_point", "ife"]
+
+# Below this, a noise coefficient is treated as zero.
+TINY = 1e-6
 
 
-def token_similarity(a, b, mu = 0.0, sigma=None):
+# ---------------------------------------------------------------------------
+# Timestep grids
+# ---------------------------------------------------------------------------
+
+
+def timestep_grid(num_steps: int, num_train_timesteps: int) -> List[int]:
     """
-    a, b: (B, T, D) activations, same layer and timestep, different seeds.
-    mu:   (D,) per-channel mean over the dataset (clips x seeds x tokens) at this layer/t.
-    sigma: optional (D,) per-channel std, to stop outlier channels dominating.
-    Returns per-sample (B,) L2 and cosine, averaged over tokens.
+    Integer timesteps 0 = t_0 < t_1 < ... < t_K = num_train_timesteps - 1,
+    as evenly spaced as integers allow. t_0 = 0 is the clean latents'
+    level (where DDIM denoising lands), t_K the pure-noise end.
+
+    At most num_train_timesteps - 1 steps are possible; that grid is every
+    training timestep. Any grid is then a subset of it.
     """
-    a = a.float() - mu
-    b = b.float() - mu
-    if sigma is not None:
-        a = a / sigma.clamp_min(1e-6)
-        b = b / sigma.clamp_min(1e-6)
+    last = num_train_timesteps - 1
+    num_steps = int(num_steps)
 
-    T = a.shape[-2]
-    # RMS token norm -> typical token has unit norm, independent of T
-    a_n = a / (a.norm(dim=(-2, -1), keepdim=True) / T**0.5).clamp_min(1e-12)
-    b_n = b / (b.norm(dim=(-2, -1), keepdim=True) / T**0.5).clamp_min(1e-12)
-    l2 = (a_n - b_n).norm(dim=-1).mean(dim=-1).item()
+    if num_steps < 1:
+        raise ValueError(f"Need at least one step, got {num_steps}.")
 
-    cosine = F.cosine_similarity(a, b, dim=-1).mean(dim=-1).item()
-    return l2, cosine
+    if num_steps > last:
+        LOGGER.warning(
+            "%d steps requested, but %d timesteps allow at most %d; using %d.",
+            num_steps,
+            num_train_timesteps,
+            last,
+            last,
+        )
+        num_steps = last
+
+    grid = torch.linspace(0, last, num_steps + 1).round().long().tolist()
+
+    if len(set(grid)) != len(grid):
+        raise RuntimeError(f"Grid has repeated timesteps: {grid}.")
+
+    return grid
 
 
+# ---------------------------------------------------------------------------
+# Model wrapper
+# ---------------------------------------------------------------------------
 
-def decode_and_save(
-    pipe,
-    latents: torch.Tensor,
-    path: Path,
-    fps: int,
-) -> torch.Tensor:
+
+class CogVideoXODE:
     """
-    Decode latents (clean or noisy) with the VAE, save them as an MP4, and
-    return the decoded video as a float32 CPU tensor (batch, 3, frames, H, W)
-    in [-1, 1].
+    The Transformer as a function of (latent, timestep label), plus the
+    schedule coefficients. Counts network calls in `nfe`.
     """
-    with torch.inference_mode():
-        latents = latents.to(device=pipe._execution_device, dtype=pipe.vae.dtype)
-        video = pipe.decode_latents(latents)
-        frames = pipe.video_processor.postprocess_video(
-            video=video, output_type="pil"
-        )[0]
 
-    export_to_video(frames, str(path), fps=fps)
-    LOGGER.info("Saved video to: %s", path)
+    def __init__(
+        self,
+        pipe,
+        prompt_embeds: torch.Tensor,
+        height: int,
+        width: int,
+        latent_frames: int,
+    ):
+        self.pipe = pipe
+        self.device = pipe._execution_device
+        self.prompt_embeds = prompt_embeds
+        self.rope = get_rotary_emb(pipe, height, width, latent_frames, self.device)
+        self.prediction_type = pipe.scheduler.config.prediction_type
+
+        if self.prediction_type not in ("v_prediction", "epsilon"):
+            raise ValueError(f"Unsupported prediction_type: {self.prediction_type}.")
+
+        alphas_cumprod = pipe.scheduler.alphas_cumprod.to(
+            device=self.device, dtype=torch.float32
+        )
+        self.a = alphas_cumprod.sqrt()
+        self.s = (1 - alphas_cumprod).clamp_min(0).sqrt()
+        self.nfe = 0
+
+    def coef(self, t: int) -> Tuple[float, float]:
+        return float(self.a[t]), float(self.s[t])
+
+    def output(self, z: torch.Tensor, label: int) -> torch.Tensor:
+        """Raw float32 model output for latent z told it is at `label`."""
+        self.nfe += 1
+        t = torch.tensor(int(label), device=self.device, dtype=torch.long)
+
+        return predict_noise(
+            self.pipe,
+            z.to(self.prompt_embeds.dtype),
+            t,
+            self.prompt_embeds,
+            False,
+            1.0,
+            self.rope,
+        )
+
+    def split(
+        self, z: torch.Tensor, output: torch.Tensor, level: int
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """(x_0, eps) implied by a model output, read at noise level `level`."""
+        a, s = self.a[level], self.s[level]
+
+        if self.prediction_type == "v_prediction":
+            return a * z - s * output, s * z + a * output
+
+        return (z - s * output) / a, output
+
+    def join(self, x0: torch.Tensor, eps: torch.Tensor, level: int) -> torch.Tensor:
+        """Latent at noise level `level` with the given x_0 and eps."""
+        return self.a[level] * x0 + self.s[level] * eps
+
+
+# ---------------------------------------------------------------------------
+# Inversion methods: generators yielding the state at every grid timestep,
+# starting with the clean latents at grid[0].
+# ---------------------------------------------------------------------------
+
+
+def naive_states(ode: CogVideoXODE, z0: torch.Tensor, grid: List[int]) -> Iterator[torch.Tensor]:
+    """Naive DDIM inversion (Euler), as in diffusion.add_inverse_DDIM_noise."""
+    z = z0
+    yield z
+
+    for cur, nxt in zip(grid[:-1], grid[1:]):
+        x0, eps = ode.split(z, ode.output(z, nxt), cur)
+        z = ode.join(x0, eps, nxt)
+        yield z
+
+
+def heun_states(ode: CogVideoXODE, z0: torch.Tensor, grid: List[int]) -> Iterator[torch.Tensor]:
+    """
+    Heun as in the Invisible Hand authors' integrators.py: naive predictor,
+    corrector at the predicted latent with the next timestep label, eps
+    estimates averaged (each read at its own latent and level), and the DDIM
+    step redone from the current latent. The last step is plain Euler.
+    """
+    z = z0
+    yield z
+    num_steps = len(grid) - 1
+
+    for k in range(num_steps):
+        cur, nxt = grid[k], grid[k + 1]
+
+        x0, eps1 = ode.split(z, ode.output(z, nxt), cur)
+        z_next = ode.join(x0, eps1, nxt)
+
+        if k + 1 < num_steps:
+            _, eps2 = ode.split(z_next, ode.output(z_next, grid[k + 2]), nxt)
+            eps = 0.5 * (eps1 + eps2)
+
+            a_c, s_c = ode.coef(cur)
+            z_next = ode.join((z - s_c * eps) / a_c, eps, nxt)
+
+        z = z_next
+        yield z
+
+
+def fixed_point_states(
+    ode: CogVideoXODE, z0: torch.Tensor, grid: List[int], iterations: int
+) -> Iterator[torch.Tensor]:
+    """
+    Fixed-point inversion (AIDI / ReNoise style, no acceleration): each step
+    solves forward_DDIM(z_next: nxt -> cur) = z with `iterations` updates,
+    starting from z_next = z. The model is evaluated at (z_next, nxt).
+
+    Both update forms have the same fixed point. The eps form is used while
+    a_nxt >= s_nxt; past that, the x_0 form, because at zero terminal SNR
+    the eps form's map is the identity and never moves.
+    """
+    z = z0
+    yield z
+
+    for cur, nxt in zip(grid[:-1], grid[1:]):
+        a_c, s_c = ode.coef(cur)
+        a_n, s_n = ode.coef(nxt)
+        eps_form = a_n >= s_n or s_c < TINY
+
+        z_next = z
+
+        for _ in range(iterations):
+            x0_n, eps_n = ode.split(z_next, ode.output(z_next, nxt), nxt)
+
+            if eps_form:
+                z_next = (a_n / a_c) * z + (s_n - a_n * s_c / a_c) * eps_n
+            else:
+                z_next = (s_n / s_c) * z + (a_n - s_n * a_c / s_c) * x0_n
+
+        z = z_next
+        yield z
+
+
+def ife_states(
+    ode: CogVideoXODE,
+    z0: torch.Tensor,
+    grid: List[int],
+    initial_estimate: bool = True,
+) -> Iterator[torch.Tensor]:
+    """
+    Iteration-Free Fixed-Point Estimator (Chen et al., arXiv 2512.08547).
+
+    x_tilde is the x_0 implied by the previous update, i.e. the paper's
+    z_0 + e_{t_{i-1}} (Eq. 14), computed as (z_{i-1}' - s eps) / a so nothing
+    is divided by eta. Each step:
+        z_hat = (s_n / s_c) z + (a_n - s_n a_c / s_c) x_tilde      (Eq. 16)
+        eps   = model eps at (z_hat, t_n)
+        x_tilde = (z - s_c eps) / a_c;  z = a_n x_tilde + s_n eps   (Eq. 17)
+    The first step uses x_tilde = z_0, i.e. e_{t_1} = 0 (Eq. 18), unless
+    initial_estimate is False, in which case it feeds z_0 itself.
+    """
+    z = z0
+    yield z
+    x_tilde = z0
+
+    for k, (cur, nxt) in enumerate(zip(grid[:-1], grid[1:])):
+        a_c, s_c = ode.coef(cur)
+        a_n, s_n = ode.coef(nxt)
+
+        if (k == 0 and not initial_estimate) or s_c < TINY:
+            z_hat = z
+        else:
+            z_hat = (s_n / s_c) * z + (a_n - s_n * a_c / s_c) * x_tilde
+
+        _, eps = ode.split(z_hat, ode.output(z_hat, nxt), nxt)
+        x_tilde = (z - s_c * eps) / a_c
+        z = ode.join(x_tilde, eps, nxt)
+        yield z
+
+
+def gaussian_states(
+    ode: CogVideoXODE, z0: torch.Tensor, grid: List[int], generator: torch.Generator
+) -> Iterator[torch.Tensor]:
+    """q(x_t | x_0) with one noise draw shared by every timestep."""
+    noise = randn_tensor(
+        z0.shape, generator=generator, device=z0.device, dtype=torch.float32
+    )
+    yield z0
+
+    for t in grid[1:]:
+        yield ode.join(z0, noise, t)
+
+
+def ddim_sample(ode: CogVideoXODE, z_T: torch.Tensor, grid: List[int]) -> torch.Tensor:
+    """Deterministic DDIM (eta = 0) from grid[-1] down to grid[0]."""
+    z = z_T
+    timesteps = grid[::-1]
+
+    for cur, prev in tqdm(
+        list(zip(timesteps[:-1], timesteps[1:])), desc="DDIM sampling", leave=False
+    ):
+        x0, eps = ode.split(z, ode.output(z, cur), cur)
+        z = ode.join(x0, eps, prev)
+
+    return z
+
+
+def build_methods(config: Dict[str, Any], device: str) -> List[Tuple[str, Callable]]:
+    """(name, fn(ode, z0, grid) -> state iterator) for every enabled method."""
+    enabled = config.get("methods", DEFAULT_METHODS)
+    gaussian_seed = int(config.get("gaussian_seed", 0))
+    ife_initial = bool(config.get("ife_initial_estimate", True))
+    methods: List[Tuple[str, Callable]] = []
+
+    for name in enabled:
+        if name == "gaussian":
+            methods.append(
+                (
+                    "gaussian",
+                    lambda ode, z0, grid: gaussian_states(
+                        ode, z0, grid, make_generator(device, gaussian_seed)
+                    ),
+                )
+            )
+        elif name == "euler":
+            methods.append(("euler", naive_states))
+        elif name == "heun":
+            methods.append(("heun", heun_states))
+        elif name == "fixed_point":
+            for iterations in config.get("fixed_point_iterations", [2, 4]):
+                iterations = int(iterations)
+                methods.append(
+                    (
+                        f"fixed_point_{iterations}",
+                        lambda ode, z0, grid, j=iterations: fixed_point_states(
+                            ode, z0, grid, j
+                        ),
+                    )
+                )
+        elif name == "ife":
+            methods.append(
+                (
+                    "ife",
+                    lambda ode, z0, grid: ife_states(ode, z0, grid, ife_initial),
+                )
+            )
+        else:
+            raise ValueError(f"Unknown method {name!r}.")
+
+    return methods
+
+
+# ---------------------------------------------------------------------------
+# Shared helpers
+# ---------------------------------------------------------------------------
+
+
+def video_ids(video_paths: List[str]) -> List[str]:
+    """Index-prefixed ids, so a path listed twice gets two entries."""
+    return [f"{i:03d}_{Path(p).stem}" for i, p in enumerate(video_paths)]
+
+
+def load_video(path: str, inference_config) -> torch.Tensor:
+    return preprocess_video(
+        load_video_tensor(path, num_frames=inference_config.num_frames),
+        height=inference_config.height,
+        width=inference_config.width,
+    )
+
+
+def decode(pipe, latents: torch.Tensor, path: Optional[Path], fps: int) -> torch.Tensor:
+    """VAE-decode latents; optionally save an MP4. Returns float32 CPU video in [-1, 1]."""
+    latents = latents.to(device=pipe._execution_device, dtype=pipe.vae.dtype)
+    video = pipe.decode_latents(latents)
+
+    if path is not None:
+        frames = pipe.video_processor.postprocess_video(video=video, output_type="pil")[0]
+        export_to_video(frames, str(path), fps=fps)
+        LOGGER.info("Saved video to: %s", path)
 
     return video.float().cpu()
 
@@ -186,422 +434,413 @@ def video_psnr(reconstruction: torch.Tensor, reference: torch.Tensor) -> float:
     return 10 * math.log10(1.0 / max(mse, 1e-12))
 
 
-def activation_rows(
-    first: Dict[int, torch.Tensor],
-    second: Dict[int, torch.Tensor],
-    layers: List[int],
-) -> List[Dict[str, Any]]:
-    """token_similarity between two layer -> activation dicts, per layer."""
-    rows = []
-
-    for layer in layers:
-        l2, cosine = token_similarity(first[layer], second[layer])
-        rows.append({"layer": layer, "l2_mean": l2, "cosine_mean": cosine})
-
-    return rows
+def relative_error(z: torch.Tensor, ref: torch.Tensor) -> float:
+    z, ref = z.float(), ref.float()
+    return ((z - ref).norm() / ref.norm().clamp_min(1e-12)).item()
 
 
-def run_experiment(config: Dict[str, Any]):
-    """
-    For every video and inversion timestep, run the inverse-DDIM round trip
-    and the SNR-matched Gaussian round trips, and save all metrics.
-    """
-    video_paths = config["video_paths"]
-    captions = config["captions"]
-    reconstruct_videos = config.get("reconstruct_videos", True)
-    save_noised_videos = config.get("save_noised_videos", True)
-    stride = int(config["ddim_inversion_stride"])
+def synchronize(device: torch.device):
+    if torch.device(device).type == "cuda":
+        torch.cuda.synchronize()
 
-    if len(captions) != len(video_paths):
+
+def check_guidance(config: Dict[str, Any], inference_config):
+    guidance_scale = float(config.get("guidance_scale", 1.0))
+
+    if guidance_scale != 1.0:
         raise ValueError(
-            f"captions are paired with video_paths by index, but there are "
-            f"{len(captions)} captions for {len(video_paths)} videos."
+            "This comparison runs without classifier-free guidance; set "
+            f"guidance_scale: 1.0 (got {guidance_scale})."
         )
 
-    # Sorted ascending: the inversion cache relies on this order.
-    inverse_timesteps = sorted(
-        {int(timestep) for timestep in config["noising_timesteps"]}
-    )
-    layers = sorted(set(config["layers"]))
-    seeds = sorted({int(seed) for seed in config["seeds"]})
-
-    if len(seeds) < 2:
-        LOGGER.warning(
-            "Fewer than two distinct seeds; no Gaussian seed_pair metrics "
-            "will be computed."
+    if inference_config.guidance_scale != 1.0:
+        LOGGER.info(
+            "Ignoring guidance_scale=%s from the inference config; using 1.0.",
+            inference_config.guidance_scale,
         )
 
+
+# ---------------------------------------------------------------------------
+# Mode: true_traj
+# ---------------------------------------------------------------------------
+
+
+def run_true_trajectory(config: Dict[str, Any]):
+    video_paths, captions = config["video_paths"], config["captions"]
     inference_config = load_inference_config(config["inference_config"])
-    height = inference_config.height
-    width = inference_config.width
-    fps = inference_config.fps
+    check_guidance(config, inference_config)
 
-    pipe, device, dtype = load_config_pipeline(inference_config)
+    save_dir = Path(config["true_trajectory_save_path"])
+    save_dir.mkdir(parents=True, exist_ok=True)
+    save_dtype = SAVE_DTYPES[config.get("true_trajectory_save_dtype", "float16")]
+    overwrite = bool(config.get("overwrite_true_trajectory", False))
 
+    pipe, device, _ = load_config_pipeline(inference_config)
     num_train_timesteps = pipe.scheduler.config.num_train_timesteps
-
-    if stride <= 0 or num_train_timesteps % stride:
-        raise ValueError(
-            f"ddim_inversion_stride must divide {num_train_timesteps}, "
-            f"got {stride}."
-        )
-
-    off_grid = [t for t in inverse_timesteps if t % stride]
-
-    if off_grid:
-        raise ValueError(
-            f"noising_timesteps {off_grid} are not multiples of "
-            f"ddim_inversion_stride={stride}."
-        )
-
-    # denoise() derives its stride as num_train_timesteps // this.
-    full_inference_steps = num_train_timesteps // stride
+    grid = timestep_grid(config["true_trajectory_steps"], num_train_timesteps)
 
     LOGGER.info(
-        "DDIM stride %d for inversion and denoising; guidance_scale=%s",
-        stride,
-        inference_config.guidance_scale,
+        "Reference: naive DDIM inversion, %d steps (t=%d..%d), saved as %s.",
+        len(grid) - 1,
+        grid[0],
+        grid[-1],
+        save_dtype,
     )
 
+    for video_id, video_path, caption in zip(video_ids(video_paths), video_paths, captions):
+        path = save_dir / f"{video_id}.pt"
+
+        if path.exists() and not overwrite:
+            LOGGER.info("Skipping %s: %s exists.", video_id, path)
+            continue
+
+        LOGGER.info("Video %s: %s | caption: %s", video_id, video_path, caption)
+
+        with torch.inference_mode():
+            video = load_video(video_path, inference_config)
+            z0 = encode_video(pipe, video).float()
+
+            prompt_embeds = encode_text(
+                pipe,
+                caption,
+                batch_size=z0.shape[0],
+                device=pipe._execution_device,
+                dtype=pipe.transformer.dtype,
+            )
+            ode = CogVideoXODE(
+                pipe,
+                prompt_embeds,
+                inference_config.height,
+                inference_config.width,
+                z0.shape[1],
+            )
+
+            states = torch.empty((len(grid), *z0.shape), dtype=save_dtype)
+
+            for k, z in enumerate(
+                tqdm(naive_states(ode, z0, grid), total=len(grid), desc="Reference inversion")
+            ):
+                states[k] = z.to(device="cpu", dtype=save_dtype)
+
+        torch.save(
+            {
+                "timesteps": torch.tensor(grid, dtype=torch.long),
+                "latents": states,
+                "clean_latents": z0.cpu(),
+                "video_path": video_path,
+                "caption": caption,
+                "scheme": "naive_ddim_target_label",
+                "height": inference_config.height,
+                "width": inference_config.width,
+                "num_frames": inference_config.num_frames,
+            },
+            path,
+        )
+        LOGGER.info(
+            "Saved reference trajectory (%d states, %d NFE) to: %s",
+            len(grid),
+            ode.nfe,
+            path,
+        )
+        del states
+
+
+# ---------------------------------------------------------------------------
+# Mode: approx_traj
+# ---------------------------------------------------------------------------
+
+
+def load_reference(path: Path) -> Dict[str, Any]:
+    """Memory-map the reference so only the matched states are read."""
+    try:
+        return torch.load(path, map_location="cpu", mmap=True, weights_only=True)
+    except TypeError:  # torch < 2.1
+        return torch.load(path, map_location="cpu")
+
+
+def run_approx_trajectory(config: Dict[str, Any]):
+    video_paths, captions = config["video_paths"], config["captions"]
+    reconstruct = bool(config.get("reconstruct_videos", True))
+    save_recon_videos = bool(config.get("save_recon_videos", True))
+    save_trajectories = bool(config.get("save_approx_trajectories", False))
+
+    inference_config = load_inference_config(config["inference_config"])
+    check_guidance(config, inference_config)
+    fps = inference_config.fps
+
+    ref_dir = Path(config["true_trajectory_save_path"])
+    out_dir = Path(config["approx_trajectory_save_path"])
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    pipe, device, _ = load_config_pipeline(inference_config)
     execution_device = pipe._execution_device
+    num_train_timesteps = pipe.scheduler.config.num_train_timesteps
 
-    output_dir = Path(config["output_dir"])
-    output_dir.mkdir(parents=True, exist_ok=True)
-    metrics_path = output_dir / "metrics.csv"
+    grid = timestep_grid(config["approx_trajectory_steps"], num_train_timesteps)
+    num_steps = len(grid) - 1
+    methods = build_methods(config, device)
 
-    with open(metrics_path, "w", newline="", encoding="utf-8") as metrics_file:
-        writer = csv.DictWriter(metrics_file, fieldnames=METRIC_FIELDS)
+    error_fields = [f"err_t{t}" for t in grid[1:]]
+    fields = [
+        "video_id",
+        "video",
+        "caption",
+        "method",
+        "num_steps",
+        "nfe_inversion",
+        "nfe_reconstruction",
+        "inversion_seconds",
+        "mean_traj_error",
+        "terminal_traj_error",
+        *error_fields,
+        "psnr",
+        "latent_mse",
+        "terminal_eps_std",
+        "terminal_eps_spatial_corr",
+        "terminal_eps_temporal_corr",
+    ]
+
+    csv_path = out_dir / f"trajectory_errors_K{num_steps}.csv"
+    summary: Dict[str, List[Dict[str, Any]]] = {}
+
+    LOGGER.info(
+        "Approximate grid: %d steps (%s ... %s); methods: %s",
+        num_steps,
+        grid[:4],
+        grid[-3:],
+        [name for name, _ in methods],
+    )
+
+    with open(csv_path, "w", newline="", encoding="utf-8") as csv_file:
+        writer = csv.DictWriter(csv_file, fieldnames=fields)
         writer.writeheader()
 
-        for video_path, caption in zip(video_paths, captions):
-            video_dir = output_dir / Path(video_path).stem
+        for video_id, video_path, caption in zip(
+            video_ids(video_paths), video_paths, captions
+        ):
+            ref_path = ref_dir / f"{video_id}.pt"
 
-            if reconstruct_videos or save_noised_videos:
-                video_dir.mkdir(parents=True, exist_ok=True)
-
-            LOGGER.info("Video: %s | caption: %s", video_path, caption)
-
-            # Encode once so every round trip starts from the same x_0.
-            with torch.inference_mode():
-                video = preprocess_video(
-                    load_video_tensor(
-                        video_path, num_frames=inference_config.num_frames
-                    ),
-                    height=height,
-                    width=width,
+            if not ref_path.exists():
+                raise FileNotFoundError(
+                    f"No reference trajectory for {video_id} at {ref_path}; "
+                    "run with mode: true_traj first."
                 )
 
-                vae_generator = make_generator(device, config["vae_seed"])
-                latents = encode_video(pipe, video, generator=vae_generator)
-                LOGGER.info("VAE latents shape: %s", tuple(latents.shape))
+            ref = load_reference(ref_path)
 
+            if ref["caption"] != caption or ref["video_path"] != video_path:
+                raise ValueError(
+                    f"{ref_path} was built for a different video or caption."
+                )
+
+            ref_index = {int(t): i for i, t in enumerate(ref["timesteps"].tolist())}
+            missing = [t for t in grid if t not in ref_index]
+
+            if missing:
+                raise ValueError(
+                    f"Grid timesteps {missing} are not in the reference "
+                    f"{ref_path}; use more true_trajectory_steps."
+                )
+
+            def reference_state(t: int) -> torch.Tensor:
+                return ref["latents"][ref_index[t]].to(
+                    device=execution_device, dtype=torch.float32
+                )
+
+            # Start from the reference's own clean latents, so every method
+            # begins at exactly the same x_0.
+            z0 = ref["clean_latents"].to(device=execution_device, dtype=torch.float32)
+            base = {"video_id": video_id, "video": video_path, "caption": caption}
+            video_dir = out_dir / video_id
+
+            if save_recon_videos or save_trajectories:
+                video_dir.mkdir(parents=True, exist_ok=True)
+
+            LOGGER.info("Video %s: %s", video_id, video_path)
+
+            with torch.inference_mode():
                 prompt_embeds = encode_text(
                     pipe,
                     caption,
-                    batch_size=latents.shape[0],
+                    batch_size=z0.shape[0],
                     device=execution_device,
                     dtype=pipe.transformer.dtype,
                 )
+                ode = CogVideoXODE(
+                    pipe,
+                    prompt_embeds,
+                    inference_config.height,
+                    inference_config.width,
+                    z0.shape[1],
+                )
 
-                negative_prompt_embeds = None
+                pixels = load_video(video_path, inference_config) if reconstruct else None
 
-                if reconstruct_videos:
-                    negative_prompt_embeds = encode_text(
+                def reconstruct_row(name: str, z_T: torch.Tensor) -> Dict[str, Any]:
+                    """DDIM-sample from z_T on the grid, decode, and score."""
+                    if not reconstruct:
+                        return {}
+
+                    nfe_before = ode.nfe
+                    recon = ddim_sample(ode, z_T, grid)
+                    recon_video = decode(
                         pipe,
-                        "",
-                        batch_size=latents.shape[0],
-                        device=execution_device,
-                        dtype=pipe.transformer.dtype,
-                    )
-
-            def write(row: Dict[str, Any]):
-                writer.writerow({"video": video_path, **row})
-
-            def round_trip(
-                noisy_latents: torch.Tensor,
-                noised_timesteps: torch.Tensor,
-                timestep: int,
-                tag: str,
-                row_base: Dict[str, Any],
-            ) -> Dict[int, torch.Tensor]:
-                """Activations, noised video, and reconstruction for one latent."""
-                with torch.inference_mode():
-                    result = collect_latent_activations(
-                        pipe,
-                        noisy_latents,
-                        noised_timesteps,
-                        layers,
-                        prompt_embeds,
-                        height=height,
-                        width=width,
-                        save_dtype=dtype,
-                    )
-
-                if save_noised_videos:
-                    decode_and_save(
-                        pipe,
-                        noisy_latents,
-                        video_dir / f"noised_{tag}_t{timestep}.mp4",
+                        recon,
+                        video_dir / f"recon_{name}_K{num_steps}.mp4"
+                        if save_recon_videos
+                        else None,
                         fps,
                     )
 
-                if reconstruct_videos:
-                    with torch.inference_mode():
-                        recon_latents = denoise(
-                            pipe,
-                            noisy_latents,
-                            timestep,
-                            prompt_embeds,
-                            negative_prompt_embeds,
-                            full_inference_steps=full_inference_steps,
-                            guidance_scale=inference_config.guidance_scale,
-                            height=height,
-                            width=width,
-                        )
+                    return {
+                        "nfe_reconstruction": ode.nfe - nfe_before,
+                        "psnr": video_psnr(recon_video, pixels),
+                        "latent_mse": (recon - z0).pow(2).mean().item(),
+                    }
 
-                    recon_video = decode_and_save(
+                if reconstruct:
+                    vae_video = decode(
                         pipe,
-                        recon_latents,
-                        video_dir / f"recon_{tag}_t{timestep}.mp4",
+                        z0,
+                        video_dir / "recon_vae_only.mp4" if save_recon_videos else None,
                         fps,
                     )
-
-                    latent_mse = (
-                        (recon_latents.float() - latents.float().to(recon_latents.device))
-                        .pow(2)
-                        .mean()
-                        .item()
-                    )
-                    psnr = video_psnr(recon_video, video)
-
-                    write(
+                    writer.writerow(
                         {
-                            **row_base,
-                            "timestep": timestep,
-                            "row_type": "recon",
-                            "latent_mse": latent_mse,
-                            "psnr": psnr,
+                            **base,
+                            "method": "vae_only",
+                            "psnr": video_psnr(vae_video, pixels),
+                            "latent_mse": 0.0,
                         }
                     )
+
+                    # The reference's own terminal noise, sampled with K steps.
+                    row = {
+                        **base,
+                        "method": "reference",
+                        "num_steps": num_steps,
+                        **reconstruct_row("reference", reference_state(grid[-1])),
+                    }
+                    writer.writerow(row)
+                    summary.setdefault("reference", []).append(row)
+
+                for name, states_fn in methods:
+                    LOGGER.info("%s: inverting with %d steps.", name, num_steps)
+
+                    nfe_before = ode.nfe
+                    errors: Dict[str, float] = {}
+                    kept: List[torch.Tensor] = []
+                    z_T = None
+
+                    synchronize(execution_device)
+                    start = time.perf_counter()
+
+                    for t, z in zip(
+                        grid,
+                        tqdm(states_fn(ode, z0, grid), total=len(grid), desc=name, leave=False),
+                    ):
+                        if t != grid[0]:
+                            errors[f"err_t{t}"] = relative_error(z, reference_state(t))
+
+                        if save_trajectories:
+                            kept.append(z.to(device="cpu", dtype=torch.float16))
+
+                        z_T = z
+
+                    synchronize(execution_device)
+                    seconds = time.perf_counter() - start
+                    nfe_inversion = ode.nfe - nfe_before
+
+                    stats = noise_statistics(
+                        pipe.scheduler, z0.cpu(), z_T.cpu(), grid[-1]
+                    )
+
+                    row = {
+                        **base,
+                        "method": name,
+                        "num_steps": num_steps,
+                        "nfe_inversion": nfe_inversion,
+                        "inversion_seconds": round(seconds, 2),
+                        "mean_traj_error": sum(errors.values()) / len(errors),
+                        "terminal_traj_error": errors[f"err_t{grid[-1]}"],
+                        **errors,
+                        "terminal_eps_std": stats["eps_hat_std"],
+                        "terminal_eps_spatial_corr": stats["eps_hat_spatial_corr"],
+                        "terminal_eps_temporal_corr": stats["eps_hat_temporal_corr"],
+                        **reconstruct_row(name, z_T),
+                    }
+
+                    writer.writerow(row)
+                    csv_file.flush()
+                    summary.setdefault(name, []).append(row)
+
+                    if save_trajectories:
+                        torch.save(
+                            {
+                                "timesteps": torch.tensor(grid),
+                                "latents": torch.stack(kept),
+                            },
+                            video_dir / f"trajectory_{name}_K{num_steps}.pt",
+                        )
 
                     LOGGER.info(
-                        "%s t=%d: latent MSE=%.5f PSNR=%.2f dB",
-                        tag,
-                        timestep,
-                        latent_mse,
-                        psnr,
+                        "%s: NFE=%d mean err=%.4f terminal err=%.4f%s",
+                        name,
+                        nfe_inversion,
+                        row["mean_traj_error"],
+                        row["terminal_traj_error"],
+                        f" PSNR={row['psnr']:.2f} dB" if reconstruct else "",
                     )
 
-                return result.activations
+                    del kept, z_T
 
-            if reconstruct_videos:
-                # Ceiling for the round trips: the VAE alone.
-                vae_video = decode_and_save(
-                    pipe, latents, video_dir / "recon_vae_only.mp4", fps
-                )
-                write(
-                    {
-                        "noising_type": "vae_only",
-                        "timestep": 0,
-                        "row_type": "recon",
-                        "latent_mse": 0.0,
-                        "psnr": video_psnr(vae_video, video),
-                    }
-                )
-                del vae_video
+            del ref
 
-            # (timestep, float32 latents) of the last inversion of this video.
-            inversion_cache: Optional[Tuple[int, torch.Tensor]] = None
+    LOGGER.info("Saved results to: %s", csv_path)
+    log_summary(summary, reconstruct)
 
-            for inverse_timestep in inverse_timesteps:
-                # ---- 1. Inverse DDIM (deterministic: no seeds)
-                start_timestep, start_latents = inversion_cache or (0, None)
 
-                LOGGER.info(
-                    "Inverse DDIM to t=%d from t=%d in %d steps",
-                    inverse_timestep,
-                    start_timestep,
-                    (inverse_timestep - start_timestep) // stride,
-                )
+def log_summary(summary: Dict[str, List[Dict[str, Any]]], reconstruct: bool):
+    """Mean over videos per method."""
 
-                with torch.inference_mode():
-                    inv_latents, inv_timesteps = add_inverse_DDIM_noise(
-                        pipe,
-                        latents,
-                        inverse_timestep,
-                        prompt_embeds,
-                        step_size=stride,
-                        height=height,
-                        width=width,
-                        start_latents=start_latents,
-                        start_timestep=start_timestep,
-                    )
+    def mean(rows, key):
+        values = [r[key] for r in rows if r.get(key) not in (None, "")]
+        return sum(values) / len(values) if values else float("nan")
 
-                    inv_stats = noise_statistics(
-                        pipe.scheduler, latents, inv_latents, inverse_timestep
-                    )
+    LOGGER.info("%-16s %6s %10s %10s %8s", "method", "NFE", "mean err", "term err", "PSNR")
 
-                inversion_cache = (inverse_timestep, inv_latents)
+    for name, rows in summary.items():
+        LOGGER.info(
+            "%-16s %6s %10.4f %10.4f %8s",
+            name,
+            rows[0].get("nfe_inversion", "-"),
+            mean(rows, "mean_traj_error"),
+            mean(rows, "terminal_traj_error"),
+            f"{mean(rows, 'psnr'):.2f}" if reconstruct else "-",
+        )
 
-                inv_base = {
-                    "inverse_timestep": inverse_timestep,
-                    "noising_type": "inverse_DDIM",
-                }
-                write(
-                    {
-                        **inv_base,
-                        "timestep": inverse_timestep,
-                        "row_type": "noise_stats",
-                        **inv_stats,
-                    }
-                )
 
-                inv_activations = round_trip(
-                    inv_latents,
-                    inv_timesteps,
-                    inverse_timestep,
-                    "inverse_DDIM",
-                    inv_base,
-                )
-
-                # ---- 2. Match a Gaussian timestep by effective SNR
-                gaussian_timestep, snr_gap = nearest_snr_timestep(
-                    pipe.scheduler, inv_stats["effective_snr"]
-                )
-
-                LOGGER.info(
-                    "Inverse DDIM t=%d: SNR=%.4g effective SNR=%.4g -> "
-                    "Gaussian t=%d (log10 SNR gap %.4f)",
-                    inverse_timestep,
-                    inv_stats["snr"],
-                    inv_stats["effective_snr"],
-                    gaussian_timestep,
-                    snr_gap,
-                )
-
-                # ---- 3. Gaussian round trips at the matched timestep
-                gaussian_activations: Dict[int, Dict[int, torch.Tensor]] = {}
-
-                for seed in seeds:
-                    gauss_base = {
-                        "inverse_timestep": inverse_timestep,
-                        "noising_type": "gaussian",
-                        "seed": seed,
-                    }
-
-                    with torch.inference_mode():
-                        generator = make_generator(device, seed)
-
-                        gauss_latents, _, gauss_timesteps = add_noise(
-                            pipe.scheduler,
-                            latents,
-                            gaussian_timestep,
-                            generator=generator,
-                        )
-
-                        gauss_stats = noise_statistics(
-                            pipe.scheduler, latents, gauss_latents, gaussian_timestep
-                        )
-
-                    write(
-                        {
-                            **gauss_base,
-                            "timestep": gaussian_timestep,
-                            "row_type": "noise_stats",
-                            **gauss_stats,
-                            "matched_log10_snr_gap": snr_gap,
-                        }
-                    )
-
-                    gaussian_activations[seed] = round_trip(
-                        gauss_latents,
-                        gauss_timesteps,
-                        gaussian_timestep,
-                        f"gaussian_seed{seed}",
-                        gauss_base,
-                    )
-
-                    del gauss_latents
-
-                # ---- 4. Activation comparisons
-                for seed in seeds:
-                    for row in activation_rows(
-                        inv_activations, gaussian_activations[seed], layers
-                    ):
-                        write(
-                            {
-                                "inverse_timestep": inverse_timestep,
-                                "noising_type": "inverse_vs_gaussian",
-                                "timestep": gaussian_timestep,
-                                "row_type": "inverse_vs_gaussian",
-                                "seed": seed,
-                                **row,
-                            }
-                        )
-
-                        LOGGER.info(
-                            "Inverse t=%d vs Gaussian t=%d seed=%d layer=%d: "
-                            "l2=%.4f cosine=%.4f",
-                            inverse_timestep,
-                            gaussian_timestep,
-                            seed,
-                            row["layer"],
-                            row["l2_mean"],
-                            row["cosine_mean"],
-                        )
-
-                for seed_a, seed_b in combinations(seeds, 2):
-                    for row in activation_rows(
-                        gaussian_activations[seed_a],
-                        gaussian_activations[seed_b],
-                        layers,
-                    ):
-                        write(
-                            {
-                                "inverse_timestep": inverse_timestep,
-                                "noising_type": "gaussian",
-                                "timestep": gaussian_timestep,
-                                "row_type": "seed_pair",
-                                "seed_a": seed_a,
-                                "seed_b": seed_b,
-                                **row,
-                            }
-                        )
-
-                # Keep partial results if a later run fails.
-                metrics_file.flush()
-                del inv_activations, gaussian_activations
-
-    LOGGER.info("Saved metrics to: %s", metrics_path)
+# ---------------------------------------------------------------------------
 
 
 def main():
-    config = dict(
-        # Gaussian noising only; inverse DDIM is deterministic.
-        seeds=[0],
-        video_paths=["/courses/CS7170.202710/students/de.t/data/open-vid/part_108/c1ZudQPMDNw_19_164to565.mp4"],
-        captions=["The video captures a delightful dessert scene. A slice of yellow cake, dusted with powdered sugar, sits on a white plate. A silver fork is inserted into the cake, ready to be used. A red strawberry, dusted with powdered sugar, is placed on top of the cake, adding a pop of color and a hint of freshness. The plate is set on a table, and the entire scene is bathed in soft, warm light, creating an inviting and appetizing atmosphere. The video is a simple yet effective portrayal of a sweet treat, with the focus on the cake and the strawberry, inviting the viewer to enjoy the dessert."],
-        # Inverse-DDIM timesteps; multiples of ddim_inversion_stride. Each
-        # gets an SNR-matched Gaussian timestep automatically.
-        noising_timesteps=[600, 900],
-        # Stride for DDIM inversion and for denoising in both round trips.
-        # Must divide 1000. Inversion to t takes t / stride steps, e.g.
-        # 600 / 2 = 300 (later timesteps resume from the cached latents).
-        ddim_inversion_stride=2,
-        output_dir="output/recon_roundtrip",
-        layers=[9, 18, 27],
-        # Model, resolution, frames, guidance_scale, and fps settings.
-        inference_config=str(Path(__file__).with_name("inference_args.yaml")),
-        # Seeds VAE latent sampling; shared by every seed and timestep.
-        vae_seed=0,
-        # Denoise, save MP4s, and write recon rows (the round trip).
-        # False only collects noise statistics and activations.
-        reconstruct_videos=True,
-        # Decode the noisy latents with the VAE as-is and save them as MP4s.
-        save_noised_videos=False,
-    )
+    with open("args.yaml", "r") as f:
+        config = yaml.safe_load(f)["recon"]
 
-    run_experiment(config)
+    if len(config["captions"]) != len(config["video_paths"]):
+        raise ValueError(
+            f"captions are paired with video_paths by index, but there are "
+            f"{len(config['captions'])} captions for {len(config['video_paths'])} videos."
+        )
+
+    mode = config.get("mode", "true_traj")
+
+    if mode == "true_traj":
+        run_true_trajectory(config)
+    elif mode == "approx_traj":
+        run_approx_trajectory(config)
+    else:
+        raise ValueError(f"mode must be 'true_traj' or 'approx_traj', got {mode!r}.")
 
     LOGGER.info("Finished successfully.")
 
