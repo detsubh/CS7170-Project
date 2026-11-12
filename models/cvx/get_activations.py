@@ -29,7 +29,7 @@ From Python:
 import argparse
 from dataclasses import dataclass, field, fields
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 import torch
 
@@ -136,6 +136,12 @@ class ActivationRecorder:
         with ActivationRecorder(transformer, [0, 15]) as recorder:
             ...
         recorder.activations[15]
+
+    With stop_early=False the forward pass runs to completion, e.g. when its
+    output is still needed. reduce_fn, if given, maps each (batch, tokens,
+    dim) activation, still on its device, to a tensor or a dict of tensors
+    (e.g. pooled features); the result is moved to CPU and stored instead of
+    the full activation.
     """
 
     def __init__(
@@ -143,12 +149,20 @@ class ActivationRecorder:
         transformer: torch.nn.Module,
         layer_ids: List[int],
         save_dtype: Optional[torch.dtype] = None,
+        stop_early: bool = True,
+        reduce_fn: Optional[
+            Callable[[torch.Tensor], Union[torch.Tensor, Dict[str, torch.Tensor]]]
+        ] = None,
     ):
         self.transformer = transformer
         self.layer_ids = sorted(set(layer_ids))
         self.save_dtype = save_dtype
+        self.stop_early = stop_early
+        self.reduce_fn = reduce_fn
 
-        self.activations: Dict[int, torch.Tensor] = {}
+        self.activations: Dict[
+            int, Union[torch.Tensor, Dict[str, torch.Tensor]]
+        ] = {}
         self.hooks = []
 
     def _make_hook(self, layer_id: int, stop_after: bool):
@@ -169,11 +183,6 @@ class ActivationRecorder:
                 # Detach from the computation graph and move off the GPU.
                 activation = activation.detach()
 
-                if self.save_dtype is not None and activation.is_floating_point():
-                    activation = activation.to(self.save_dtype)
-
-                self.activations[layer_id] = activation.cpu().contiguous()
-
                 # Debug: this runs on every forward pass.
                 LOGGER.debug(
                     "Captured layer=%d shape=%s",
@@ -181,10 +190,31 @@ class ActivationRecorder:
                     tuple(activation.shape),
                 )
 
-            if stop_after:
+                if self.reduce_fn is not None:
+                    # Reduced on the activation's device, so only the
+                    # (small) result is copied to CPU.
+                    reduced = self.reduce_fn(activation)
+
+                    if torch.is_tensor(reduced):
+                        self.activations[layer_id] = self._to_cpu(reduced)
+                    else:
+                        self.activations[layer_id] = {
+                            key: self._to_cpu(value)
+                            for key, value in reduced.items()
+                        }
+                else:
+                    self.activations[layer_id] = self._to_cpu(activation)
+
+            if stop_after and self.stop_early:
                 raise _StopForward
 
         return hook
+
+    def _to_cpu(self, tensor: torch.Tensor) -> torch.Tensor:
+        if self.save_dtype is not None and tensor.is_floating_point():
+            tensor = tensor.to(self.save_dtype)
+
+        return tensor.cpu().contiguous()
 
     def register(self):
         """Register hooks on selected transformer blocks."""
