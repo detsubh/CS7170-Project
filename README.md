@@ -51,7 +51,8 @@ how much the baseline's internal representations already encode intuitive physic
   offloading.
 - **`video_processing.py`** reads a video, samples a fixed number of frames uniformly,
   and resizes and normalises it into the `(batch, 3, frames, H, W)` layout in `[-1, 1]`
-  that the CogVideoX VAE expects.
+  that the CogVideoX VAE expects. Its `make_video_frame_grid(video_paths, fps)` helper
+  returns a labeled PIL image containing frames sampled at the requested rate.
 - **`diffusion.py`** wraps the pipeline's own VAE, scheduler and text encoder: VAE
   encoding/decoding, Gaussian forward noising, DDIM inversion and DDIM denoising on a
   shared timestep grid, text and rotary-embedding inputs for the Transformer, and

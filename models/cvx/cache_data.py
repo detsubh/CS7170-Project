@@ -30,6 +30,13 @@ inv_noised
     1920) for a stride of 4. One activation per (step, layer, pooling),
     i.e. #noise_level_steps x #layers x #activation_pooling per video.
 
+With an empty prompt (both modes), the T5 embedding of "" is read from
+null_text_embedding_path (default <output_root or cache_root>/
+null_text_embedding.pt). If that file is missing, only the text encoder is
+loaded, the embedding is encoded once and saved there, and the encoder is
+freed. The pipeline that runs the Transformer is loaded without the T5
+encoder and tokenizer. A non-empty prompt is encoded with T5 as before.
+
 Raw metadata columns used: SceneIndex (scene; 0_1 and 0_2 are generations
 of scene 0), file_name (video path relative to the split directory),
 condition, and type ({1,2}_Possible -> 1, {1,2}_Impossible -> 0).
@@ -47,7 +54,9 @@ Main.
     python cache_data.py
 """
 
+import gc
 import json
+import os
 import sys
 from functools import partial
 from pathlib import Path
@@ -99,7 +108,17 @@ TMP_SUFFIX = ".tmp"
 
 DEFAULT_SPLIT = "Main"
 
+# Files under a split directory that count as videos.
+VIDEO_EXTENSIONS = {".mp4", ".avi", ".mov", ".mkv", ".webm"}
+
 INVERSION_METHODS = ("ife",)
+
+# Null-text embedding cache: encode_text's sequence length, the default file
+# name, and the pipeline components skipped with and without text.
+NULL_TEXT_SEQ_LEN = 226
+NULL_TEXT_FILE = "null_text_embedding.pt"
+TEXT_COMPONENTS = ("text_encoder", "tokenizer")
+TEXT_ONLY_SKIP = ("transformer", "vae")
 
 
 def split_of(config: Dict[str, Any]) -> str:
@@ -123,9 +142,14 @@ def load_raw_metadata(
     """
     Read <data_root>/<split>/metadata.csv and add the label, base scene,
     full video path, and cache file of every row.
+
+    Every video file under <data_root>/<split> (any depth, VIDEO_EXTENSIONS)
+    must be listed in metadata.csv. Rows whose video is not on disk are
+    dropped (logged), so only the videos present are cached.
     """
     split_dir = Path(data_root) / split
-    df = pd.read_csv(split_dir / "metadata.csv", dtype=str)[RAW_COLUMNS]
+    metadata_path = split_dir / "metadata.csv"
+    df = pd.read_csv(metadata_path, dtype=str)[RAW_COLUMNS]
 
     df["label"] = df["type"].map(type_to_label)
     # 0_1, 0_2 are regenerations of scene 0.
@@ -133,12 +157,40 @@ def load_raw_metadata(
     df["video_path"] = [str(split_dir / name) for name in df["file_name"]]
     df["cache_file"] = df["name"].map(video_cache_file)
 
-    missing = [path for path in df["video_path"] if not Path(path).is_file()]
+    # Normalized so "a/./b.mp4" and "a/b.mp4" compare equal.
+    listed = {os.path.normpath(path) for path in df["video_path"]}
+    on_disk = {
+        os.path.normpath(str(path))
+        for path in split_dir.rglob("*")
+        if path.suffix.lower() in VIDEO_EXTENSIONS and path.is_file()
+    }
 
-    if missing:
+    unlisted = sorted(on_disk - listed)
+
+    if unlisted:
+        raise ValueError(
+            f"{len(unlisted)} videos in {split_dir} are not listed in "
+            f"{metadata_path}, e.g. {unlisted[0]}"
+        )
+
+    is_present = df["video_path"].map(lambda path: os.path.normpath(path) in on_disk)
+    num_missing = int((~is_present).sum())
+
+    if num_missing:
+        LOGGER.info(
+            "%d of %d videos listed in %s are not in %s; skipping them, "
+            "e.g. %s",
+            num_missing,
+            len(df),
+            metadata_path,
+            split_dir,
+            df.loc[~is_present, "video_path"].iloc[0],
+        )
+        df = df[is_present].reset_index(drop=True)
+
+    if df.empty:
         raise FileNotFoundError(
-            f"{len(missing)} videos listed in {split_dir / 'metadata.csv'} "
-            f"are missing, e.g. {missing[0]}"
+            f"None of the videos listed in {metadata_path} are in {split_dir}."
         )
 
     return df
@@ -218,6 +270,149 @@ def token_grid_for(transformer, latents: torch.Tensor) -> Tuple[int, int, int]:
         latents.shape[1] // patch_size_t,
         latents.shape[-2] // patch_size,
         latents.shape[-1] // patch_size,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Text conditioning: an empty prompt uses a cached null-text embedding, so
+# the T5 encoder is never part of the pipeline that runs the Transformer.
+# ---------------------------------------------------------------------------
+
+
+def load_null_prompt_embeds(path: Union[str, Path], inference_config) -> torch.Tensor:
+    """
+    The (1, 226, 4096) T5 embedding of the empty prompt, on the CPU. Read
+    from path; if the file is missing, the text encoder alone is loaded
+    once to encode it, the result is saved to path, and the encoder freed.
+    """
+    path = Path(path)
+    expected = {
+        "prompt": "",
+        "model_path": inference_config.model_path,
+        "max_sequence_length": NULL_TEXT_SEQ_LEN,
+    }
+
+    if path.is_file():
+        saved = torch.load(path, map_location="cpu", weights_only=True)
+        mismatched = {
+            key: (saved.get(key), value)
+            for key, value in expected.items()
+            if saved.get(key) != value
+        }
+
+        if mismatched:
+            raise ValueError(
+                f"{path} holds a different null text embedding (saved, "
+                f"expected): {mismatched}. Delete it or set another "
+                "null_text_embedding_path."
+            )
+
+        prompt_embeds = saved["prompt_embeds"]
+        LOGGER.info(
+            "Loaded null text embedding %s from: %s",
+            tuple(prompt_embeds.shape),
+            path,
+        )
+        return prompt_embeds
+
+    LOGGER.info("No null text embedding at %s; encoding it once with T5.", path)
+
+    # Only the tokenizer and T5 encoder (and the scheduler) are loaded.
+    pipe, _, _ = load_config_pipeline(
+        inference_config, skip_components=TEXT_ONLY_SKIP
+    )
+
+    with torch.inference_mode():
+        prompt_embeds = encode_text(
+            pipe,
+            "",
+            batch_size=1,
+            device=pipe._execution_device,
+            dtype=pipe.text_encoder.dtype,
+            max_sequence_length=NULL_TEXT_SEQ_LEN,
+        ).cpu()
+
+    # A normal (non-inference) tensor, usable outside inference_mode.
+    prompt_embeds = prompt_embeds.clone()
+
+    del pipe
+    gc.collect()
+
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(path.name + TMP_SUFFIX)
+    torch.save(
+        {
+            **expected,
+            "prompt_embeds": prompt_embeds,
+            "dtype": str(prompt_embeds.dtype),
+        },
+        tmp_path,
+    )
+    tmp_path.replace(path)
+    LOGGER.info(
+        "Saved null text embedding %s to: %s; T5 encoder freed.",
+        tuple(prompt_embeds.shape),
+        path,
+    )
+
+    return prompt_embeds
+
+
+def prepare_prompt_embeds(
+    config: Dict[str, Any],
+    inference_config,
+    batch_size: int,
+    needs_text: bool = True,
+) -> Tuple[Optional[torch.Tensor], Tuple[str, ...]]:
+    """
+    Text conditioning to use before the main pipeline is loaded:
+    (prompt_embeds, skip_components) for load_config_pipeline.
+
+    Without text (needs_text False), or with an empty prompt, the T5
+    encoder is skipped; an empty prompt gives the cached null-text
+    embedding (null_text_embedding_path, by default
+    <output_root or cache_root>/null_text_embedding.pt) repeated to
+    (batch_size, 226, 4096). A non-empty prompt returns (None, ()): the
+    pipeline keeps T5 and encodes it (see resolve_prompt_embeds).
+    """
+    if not needs_text:
+        return None, TEXT_COMPONENTS
+
+    if config.get("prompt"):
+        return None, ()
+
+    path = config.get("null_text_embedding_path") or (
+        Path(config.get("output_root") or config["cache_root"]) / NULL_TEXT_FILE
+    )
+    prompt_embeds = load_null_prompt_embeds(path, inference_config)
+
+    return prompt_embeds.repeat(batch_size, 1, 1), TEXT_COMPONENTS
+
+
+def resolve_prompt_embeds(
+    pipe,
+    prompt: str,
+    prompt_embeds: Optional[torch.Tensor],
+    batch_size: int,
+) -> torch.Tensor:
+    """
+    prompt_embeds from prepare_prompt_embeds on the Transformer's device and
+    dtype, or, if None, prompt encoded with the pipeline's T5 encoder.
+    """
+    if prompt_embeds is None:
+        return encode_text(
+            pipe,
+            prompt,
+            batch_size=batch_size,
+            device=pipe._execution_device,
+            dtype=pipe.transformer.dtype,
+        )
+
+    return prompt_embeds.to(
+        device=pipe._execution_device, dtype=pipe.transformer.dtype
     )
 
 
@@ -382,9 +577,16 @@ def encode_videos(
     config: Dict[str, Any],
 ):
     """Encode every video in todo and save one cache file per video."""
-    pipe, device, _ = load_config_pipeline(inference_config)
-
-    prompt_embeds: Optional[torch.Tensor] = None
+    # Before the main pipeline, so it can be loaded without T5.
+    prompt_embeds, skip_components = prepare_prompt_embeds(
+        config,
+        inference_config,
+        config["batch_size"],
+        needs_text=cache_config["store_activations"],
+    )
+    pipe, device, _ = load_config_pipeline(
+        inference_config, skip_components=skip_components
+    )
 
     if cache_config["store_activations"]:
         # Logged once here; the per-pass hook logs are at debug level.
@@ -404,12 +606,8 @@ def encode_videos(
         )
 
         with torch.inference_mode():
-            prompt_embeds = encode_text(
-                pipe,
-                cache_config["prompt"],
-                batch_size=config["batch_size"],
-                device=pipe._execution_device,
-                dtype=pipe.transformer.dtype,
+            prompt_embeds = resolve_prompt_embeds(
+                pipe, cache_config["prompt"], prompt_embeds, config["batch_size"]
             )
 
     loader = make_video_loader(todo, cache_config, config)
@@ -735,8 +933,13 @@ def encode_videos_inverse(
     cache_config: Dict[str, Any],
     pipe,
     config: Dict[str, Any],
+    prompt_embeds: Optional[torch.Tensor] = None,
 ):
-    """Invert every video in todo and save its activations, one file per video."""
+    """
+    Invert every video in todo and save its activations, one file per video.
+    prompt_embeds come from prepare_prompt_embeds; None encodes the prompt
+    with the pipeline's T5 encoder.
+    """
     blocks = pipe.transformer.transformer_blocks
     LOGGER.info(
         "%s inversion, %d steps | tapping %d of %d Transformer blocks (%s) | "
@@ -753,12 +956,8 @@ def encode_videos_inverse(
     )
 
     with torch.inference_mode():
-        prompt_embeds = encode_text(
-            pipe,
-            cache_config["prompt"],
-            batch_size=config["batch_size"],
-            device=pipe._execution_device,
-            dtype=pipe.transformer.dtype,
+        prompt_embeds = resolve_prompt_embeds(
+            pipe, cache_config["prompt"], prompt_embeds, config["batch_size"]
         )
 
     loader = make_video_loader(todo, cache_config, config)
@@ -791,8 +990,16 @@ def cache_inverse_split(config: Dict[str, Any]):
     """inv_noised: cache IFE-inversion activations of one split."""
     inference_config = load_inference_config(config["inference_config"])
 
+    # With an empty prompt, the cached null-text embedding (encoded once if
+    # missing) replaces T5, which the main pipeline then never loads.
+    prompt_embeds, skip_components = prepare_prompt_embeds(
+        config, inference_config, config["batch_size"]
+    )
+
     # Loaded up front: layers: all needs the number of Transformer blocks.
-    pipe, _, _ = load_config_pipeline(inference_config)
+    pipe, _, _ = load_config_pipeline(
+        inference_config, skip_components=skip_components
+    )
 
     cache_config = build_inverse_cache_config(
         config,
@@ -807,7 +1014,7 @@ def cache_inverse_split(config: Dict[str, Any]):
         split_dir,
         cache_config,
         lambda todo: encode_videos_inverse(
-            todo, split_dir, cache_config, pipe, config
+            todo, split_dir, cache_config, pipe, config, prompt_embeds
         ),
     )
 

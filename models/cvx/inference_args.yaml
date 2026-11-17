@@ -30,7 +30,7 @@ inference:
   seed: 42
   fps: 8
   # Do not access the network; require a local/cached model.
-  local_files_only: True
+  local_files_only: False
   # Sequential CPU offloading uses less VRAM but is slower.
   # Set to false to keep the whole pipeline on the GPU.
   cpu_offload: False

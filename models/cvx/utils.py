@@ -8,7 +8,7 @@ device and dtype selection, pipeline loading, and seeded generators.
 import logging
 from dataclasses import dataclass, fields
 from pathlib import Path
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, Sequence, Tuple
 
 import torch
 import yaml
@@ -190,6 +190,7 @@ def load_pipeline(
     device: str,
     local_files_only: bool,
     cpu_offload: bool,
+    skip_components: Sequence[str] = (),
 ) -> CogVideoXPipeline:
     """
     Load CogVideoX from a Hugging Face model ID or local directory.
@@ -197,19 +198,26 @@ def load_pipeline(
     If model_path is a model ID, Hugging Face downloads it into the local
     Hugging Face cache automatically. If model_path is a local directory,
     loading occurs entirely from that directory.
+
+    Components named in skip_components (e.g. text_encoder, tokenizer) are
+    not loaded and stay None on the pipeline.
     """
     LOGGER.info("Loading model from: %s", model_path)
     LOGGER.info("Using dtype: %s", dtype)
     LOGGER.info("Using device: %s", device)
 
+    if skip_components:
+        LOGGER.info("Not loading: %s", ", ".join(skip_components))
+
     pipe = CogVideoXPipeline.from_pretrained(
         model_path,
         torch_dtype=dtype,
         local_files_only=local_files_only,
+        **{name: None for name in skip_components},
     )
 
     # These options reduce VAE memory usage.
-    if hasattr(pipe, "vae"):
+    if getattr(pipe, "vae", None) is not None:
         pipe.vae.enable_slicing()
         pipe.vae.enable_tiling()
 
@@ -230,10 +238,12 @@ def load_pipeline(
 
 def load_config_pipeline(
     config: InferenceConfig,
+    skip_components: Sequence[str] = (),
 ) -> Tuple[CogVideoXPipeline, str, torch.dtype]:
     """
     Resolve the device and dtype from an InferenceConfig and load the
-    pipeline it describes. Returns (pipe, device, dtype).
+    pipeline it describes, without skip_components. Returns (pipe, device,
+    dtype).
     """
     device, dtype = resolve_device_and_dtype(config.dtype)
 
@@ -243,6 +253,7 @@ def load_config_pipeline(
         device=device,
         local_files_only=config.local_files_only,
         cpu_offload=config.cpu_offload,
+        skip_components=skip_components,
     )
 
     return pipe, device, dtype
