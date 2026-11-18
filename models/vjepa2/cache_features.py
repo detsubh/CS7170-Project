@@ -3,7 +3,7 @@
 """
 Encode IntPhys2 videos once with the V-JEPA 2 encoder and cache the pooled
 outputs of the chosen blocks with each video's label, condition, and scene,
-for linear probing. V-JEPA 2 counterpart of models/cvx/cache_latents.py;
+for linear probing. V-JEPA 2 counterpart of models/cvx/cache_data.py (fw_noised);
 the cache format is defined in data.py (codebase root), which reads it back.
 
 V-JEPA 2 has no diffusion timestep or noise seed, so every activation is
@@ -14,7 +14,7 @@ No VAE latents are stored, so data.py's feature="latents" is unavailable.
 
 Raw metadata handling, the label mapping, resume, .tmp-then-rename saves,
 cache_config.json checks, and metadata.csv-written-last all match
-cache_latents.py.
+cache_data.py.
 
 Settings are in the config inside main(); model settings (model_path,
 num_frames, resolution, resize_mode, dtype) come from model_args.yaml.
@@ -150,7 +150,7 @@ def pool_activation(
     """
     Pool (batch, tokens, dim) block outputs: mean -> (batch, dim), time ->
     (batch, frames / tubelet, dim), none -> unchanged. Tokens are ordered
-    (frames, rows, cols) as in token_grid. Same as cache_latents.py.
+    (frames, rows, cols) as in token_grid. Same as pool_activation in cache_data.py.
     """
     if pooling == "none":
         return activation.half()

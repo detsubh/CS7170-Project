@@ -26,7 +26,7 @@ how much the baseline's internal representations already encode intuitive physic
 │   │   ├── inference.py        # Text-to-video inference
 │   │   ├── get_activations.py  # Transformer activations for one input video
 │   │   ├── read_activation.py  # Example for loading a saved activation file
-│   │   ├── cache_latents.py    # Encode IntPhys2 and cache latents + pooled activations
+│   │   ├── cache_data.py       # Cache IntPhys2 latents/activations (forward or inverse noising)
 │   │   ├── gaussian_probe.py   # Train / evaluate possible-vs-impossible linear probes
 │   │   ├── recon.py            # DDIM inversion vs SNR-matched Gaussian noising experiment
 │   │   ├── diffusion.py        # VAE encode/decode, noising, DDIM inversion and denoising
@@ -82,13 +82,20 @@ how much the baseline's internal representations already encode intuitive physic
 
 ### Physics probing on IntPhys2
 
-1. **`cache_latents.py`** encodes every video of an IntPhys2 split (`Main` or `Debug`) once
-   with the VAE and caches the fp16 latents together with the label (1 = possible,
-   0 = impossible), condition and scene. With `store_activations`, it also noises the
-   latents to each configured timestep with each noise seed, runs the Transformer, and
-   caches the pooled outputs of the chosen layers (defaults: timesteps `300, 800`, layers
-   `10, 18`, seeds `0–3`, mean pooling to a 1920-d vector). Interrupted runs resume where
-   they stopped.
+1. **`cache_data.py`** caches features for an IntPhys2 split (`Main` or `Debug`). The
+   mode is set in the `cache_data` section of `args.yaml`:
+   - **`fw_noised`** encodes every video once with the VAE and caches the fp16 latents
+     together with the label (1 = possible, 0 = impossible), condition and scene. With
+     `store_activations`, it also noises the latents to each configured timestep with each
+     noise seed, runs the Transformer, and caches the pooled outputs of the chosen layers
+     (defaults: timesteps `300, 800`, layers `10, 18`, seeds `0–3`, mean pooling to a
+     1920-d vector).
+   - **`inv_noised`** inverts each video's latents with DDIM inversion (IFE, from
+     `recon.py`) and caches only the pooled Transformer activations at the requested
+     noise-level steps and layers, with `mean` and/or `spatial_mean` pooling. These are
+     read with `CachedInverseActivationDataset` in `data.py`.
+
+   Interrupted runs resume where they stopped.
 2. **`data.py`** (repository root) defines that cache format and provides
    `CachedIntPhys2Dataset`, which can select any combination of timesteps, layers and seeds,
    plus a train/test split by scene, so that generations of the same scene never appear
@@ -141,13 +148,14 @@ cd ../video-repa
 python run.py --config inference_args.yaml                    # VideoREPA-2B video
 ```
 
-The experiment scripts take their settings from the `config` dictionary in their
-`main()` function. That includes dataset, cache and output paths, which currently point
+`cache_data.py` reads its settings from the `cache_data` section of `args.yaml`; the
+other experiment scripts take theirs from the `config` dictionary in their `main()`
+function. That includes dataset, cache and output paths, which currently point
 to directories on the course cluster and need to be changed before running anywhere else.
 
 ```bash
 cd models/cvx
-python cache_latents.py      # 1. cache IntPhys2 latents and activations
+python cache_data.py         # 1. cache IntPhys2 latents and activations (mode in args.yaml)
 python gaussian_probe.py     # 2. mode="train", then rerun with mode="eval"
 python recon.py              # DDIM inversion vs Gaussian noising round trip
 

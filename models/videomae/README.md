@@ -10,7 +10,7 @@ video encoder ([`MCG-NJU/videomae-*`](https://huggingface.co/MCG-NJU), native in
 | `utils.py` | Config loading, device/dtype, model loading, input-shape check, encoder block lookup | `utils.py` |
 | `video_processing.py` | Same frame decoding/sampling as cvx; resize or center crop + ImageNet normalization | `video_processing.py` |
 | `get_activations.py` | Encoder block outputs for one video → `features/layer_XX.pt` | `get_activations.py` |
-| `cache_features.py` | Encode IntPhys2 and cache pooled activations in the `data.py` format | `cache_latents.py` |
+| `cache_features.py` | Encode IntPhys2 and cache pooled activations in the `data.py` format | `cache_data.py` (`fw_noised`) |
 | `probe.py` | Runs `models/cvx/gaussian_probe.py` with a VideoMAE config | `gaussian_probe.py` |
 
 ## Checkpoint

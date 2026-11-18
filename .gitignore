@@ -19,3 +19,5 @@ htmlcov/
 *.ipynb
 test.py
 *.yaml
+
+/project_checkin/

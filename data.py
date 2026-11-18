@@ -2,9 +2,9 @@
 
 """
 IntPhys2 data loading for linear probes, from the cache written by
-cache_latents.py. Raw videos are never read here.
+cache_data.py. Raw videos are never read here.
 
-Cache layout (this module owns the format; cache_latents.py imports it):
+Cache layout (this module owns the format; cache_data.py imports it):
 
     <cache_root>/<split>/
         cache_config.json   encoding settings: num_frames, height, width,
@@ -122,7 +122,7 @@ def load_cache_metadata(
 
     if not metadata_path.is_file():
         raise FileNotFoundError(
-            f"{metadata_path} not found; run cache_latents.py for split "
+            f"{metadata_path} not found; run cache_data.py for split "
             f"{split} first (it writes this file last)."
         )
 

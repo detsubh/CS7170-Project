@@ -11,7 +11,7 @@ requires every one of those probes and runs each on the test split at every
 seed. The split is by scene (data.split_by_scene), so train and test share
 no scene; it must match between train and eval.
 
-Activations come from the cache written by cache_latents.py (format in
+Activations come from the cache written by cache_data.py, mode fw_noised (format in
 data.py, codebase root) and are read once into memory, so the cache files
 are not re-read every epoch.
 
@@ -603,7 +603,7 @@ def main():
         #data
         # Noise seeds; train fits one probe per timestep x layer x seed.
         seeds = [0, 1, 2, 3],
-        # cache_root of cache_latents.py, holding <split>/.
+        # cache_root of cache_data.py (fw_noised), holding <split>/.
         cached_data_root=r"/scratch/de.t/7170/cached_data/",
         split="Main",
         # Fraction of scenes used for training; the rest form the test set.
