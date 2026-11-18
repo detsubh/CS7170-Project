@@ -20,6 +20,5 @@ htmlcov/
 test.py
 # *.yaml
 
-/project_checkin/
 
 /notes/

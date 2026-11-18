@@ -70,8 +70,27 @@ CogVideoX sees 49 frames (13 latent slices). Here, 16 frames are sampled
 uniformly over the whole clip, so the stride between sampled frames is large and
 a brief violation (e.g. an object vanishing for a few frames) can fall between
 them. Report this as a limitation, or spot-check impossible clips. With `time`
-pooling the encoder gives 8 temporal tokens, so a 3-chunk temporal pooling
-splits them unevenly (3/3/2).
+pooling the encoder gives 8 temporal tokens, so the 3-chunk pooling splits them
+unevenly (3/3/2; see below).
+
+## Pooling variants and surprise
+
+`cache_features.py` caches `pooling="time"`, the spatial mean per temporal slice
+(8 slices at 16 frames). That one cache serves both of the report's pooling variants.
+`gaussian_probe.py` builds the features at probe time:
+
+- `feature_pooling="mean"` averages the slices. This is identical to mean pooling
+  over all tokens, because every slice has the same number of tokens.
+- `feature_pooling="chunks"` averages `num_chunks` contiguous groups of slices
+  (8 → 3/3/2) and flattens them, so one linear probe sees all chunks.
+
+Run `probe.py` train + eval once per variant. They can share `output_dir`, since
+chunk files get a `_chunks3` suffix. Eval also writes `probe_scores*.csv` (per-video
+score and surprise, `surprise = logit(impossible) - logit(possible)`) and
+`probe_surprise*.csv` (paired accuracy: surprise(impossible) > surprise(possible)
+within each `pair_by` group). If most groups are skipped for lacking a label,
+rerun with `pair_by="scene"`, or use
+`python ../cvx/surprise.py probes/probe_scores.csv --pair_by scene`.
 
 ## Usage
 

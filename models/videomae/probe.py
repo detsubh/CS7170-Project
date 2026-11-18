@@ -43,7 +43,8 @@ def main():
         probe_seed=0,
         # Standardize each feature with the training mean and std.
         standardize=True,
-        # Probe checkpoints, probe_eval.csv, and seed_cosine_similarity.csv.
+        # Probe checkpoints, probe_eval.csv, probe_scores.csv, and
+        # probe_surprise.csv (chunk runs add a _chunks3 suffix).
         output_dir=str(Path(__file__).with_name("probes")),
 
         # data
@@ -60,6 +61,17 @@ def main():
         layers=list(range(12)),
         # DataLoader workers that read the cache files.
         num_workers=1,
+
+        # features: report pooling variant 1 ("mean") or 2 ("chunks"). Both
+        # come from the same time-pooled cache; run train + eval per variant.
+        feature_pooling="mean",
+        # chunks only: 24 temporal slices -> 3 x 8, aligned with
+        # CogVideoX latent frames 1-12 (the first frame is already dropped).
+        num_chunks=3,
+        chunk_drop_first=False,
+        # Groups of matched possible/impossible videos for the paired
+        # surprise (probe_surprise*.csv): SceneIndex or scene.
+        pair_by="SceneIndex",
     )
 
     if config["mode"] not in gaussian_probe.MODES:

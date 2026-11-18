@@ -1,0 +1,49 @@
+\section{Appendix}
+\label{sec:suppl}
+
+\begin{table}[!ht]
+\centering\footnotesize\setlength{\tabcolsep}{3pt}
+\caption{SSL encoder configurations.}
+\label{tab:ssl}
+\begin{tabular}{lcc}
+\toprule
+ & VideoMAEv2 & V-JEPA \\
+\midrule
+Backbone (blocks) & ViT-B/16 (12) & ViT-L/16 (24) \\
+Input & $48\times160\times240$ & $16\times224\times224$ \\
+Token grid & $24\times10\times15$ & $8\times14\times14$ \\
+Temporal chunks & 8/8/8 & 3/3/2 \\
+Layers probed & all & all \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Some of the reconstructed video samples from OpenVid-1M dataset using the different approximation methods. Gaussian noised reconstruction deviates away from the true samples. All inversions (noising) and denoising are done at CFG scale 1.0 for text prompt conditioning.
+
+\begin{figure*}[!ht]
+    \centering
+    \includegraphics[width=1\linewidth]{imgs/fg1.png}
+    \caption{Reconstructed video 1 from OpenVid-1M dataset with denoised and noised for 100 inversion steps.}
+    \label{fig:recon1}
+\end{figure*}
+
+\begin{figure*}[!ht]
+    \centering
+    \includegraphics[width=1\linewidth]{imgs/fg2.png}
+    \caption{Reconstructed video 2 from OpenVid-1M dataset with denoised and noised for 100 inversion steps.}
+    \label{fig:recon2}
+\end{figure*}
+
+\begin{figure*}[!ht]
+    \centering
+    \includegraphics[width=1\linewidth]{imgs/fg3.png}
+    \caption{Reconstructed video 3 from OpenVid-1M dataset with denoised and noised for 100 inversion steps.}
+    \label{fig:recon3}
+\end{figure*}
+
+\begin{figure*}[!ht]
+    \centering
+    \includegraphics[width=1\linewidth]{imgs/fg4.png}
+    \caption{Reconstructed video 4 from OpenVid-1M dataset with denoised and noised for 100 inversion steps.}
+    \label{fig:recon4}
+\end{figure*}

@@ -341,8 +341,10 @@ def main():
         layers=list(range(12)),
         # mean: (hidden,), time: (encoder frames / 2, hidden) = (24, 768) by
         # default, none: (tokens, hidden) = (3600, 768) by default.
-        # gaussian_probe.py needs mean.
-        pooling="mean",
+        # time serves both report pooling variants: gaussian_probe.py
+        # averages the slices (feature_pooling "mean", identical to mean
+        # pooling) or chunks them ("chunks", 24 slices -> 3 x 8).
+        pooling="time",
     )
 
     cache_split(config)

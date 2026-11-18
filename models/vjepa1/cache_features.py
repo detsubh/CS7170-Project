@@ -345,11 +345,12 @@ def main():
         # Encoder block indices. ViT-L has 24 (0-23), ViT-H 32 (0-31).
         # 8 and 14 sit at the same relative depth as CogVideoX's 10 and 18
         # of 30. One pass records all of them, so a sweep is cheap.
-        layers=[4, 8, 14, 20, 23],
+        layers=list(range(24)),
         # mean: (hidden,), time: (frames / 2, hidden), none: (tokens, hidden).
-        # With 16 frames, time pooling gives 8 temporal tokens.
-        # gaussian_probe.py needs mean.
-        pooling="mean",
+        # time (8 temporal slices at 16 frames) serves both report pooling
+        # variants: gaussian_probe.py averages the slices (feature_pooling
+        # "mean", identical to mean pooling) or chunks them ("chunks").
+        pooling="time",
     )
 
     cache_split(config)

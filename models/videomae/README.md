@@ -78,6 +78,25 @@ of view. `center_crop` scales to cover the target size and crops the center.
   the alignment target. Blocks 4 and 7 sit at the same relative depth as CogVideoX's
   10 and 18 of 30.
 
+## Pooling variants and surprise
+
+`cache_features.py` caches `pooling="time"`, the spatial mean per temporal slice
+(24 slices with the default protocol). That one cache serves both of the report's pooling variants.
+`gaussian_probe.py` builds the features at probe time:
+
+- `feature_pooling="mean"` averages the slices. This is identical to mean pooling
+  over all tokens, because every slice has the same number of tokens.
+- `feature_pooling="chunks"` averages `num_chunks` contiguous groups of slices
+  (24 → 8/8/8, aligned 2:1 with CogVideoX latent frames 1–12) and flattens them, so one linear probe sees all chunks.
+
+Run `probe.py` train + eval once per variant. They can share `output_dir`, since
+chunk files get a `_chunks3` suffix. Eval also writes `probe_scores*.csv` (per-video
+score and surprise, `surprise = logit(impossible) - logit(possible)`) and
+`probe_surprise*.csv` (paired accuracy: surprise(impossible) > surprise(possible)
+within each `pair_by` group). If most groups are skipped for lacking a label,
+rerun with `pair_by="scene"`, or use
+`python ../cvx/surprise.py probes/probe_scores.csv --pair_by scene`.
+
 ## Usage
 
 ```bash

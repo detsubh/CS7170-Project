@@ -43,7 +43,8 @@ def main():
         probe_seed=0,
         # Standardize each feature with the training mean and std.
         standardize=True,
-        # Probe checkpoints, probe_eval.csv, and seed_cosine_similarity.csv.
+        # Probe checkpoints, probe_eval.csv, probe_scores.csv, and
+        # probe_surprise.csv (chunk runs add a _chunks3 suffix).
         output_dir=str(Path(__file__).with_name("probes")),
 
         # data
@@ -56,10 +57,21 @@ def main():
         # Same as the CogVideoX probes, so the scene split matches.
         train_subset_fraction=0.7,
         split_seed=42,
-        # Subset of the cached layers.
-        layers=[4, 8, 14, 20, 23],
+        # Subset of the cached layers (ViT-L: 0-23).
+        layers=list(range(24)),
         # DataLoader workers that read the cache files.
         num_workers=1,
+
+        # features: report pooling variant 1 ("mean") or 2 ("chunks"). Both
+        # come from the same time-pooled cache; run train + eval per variant.
+        feature_pooling="mean",
+        # chunks only: 8 temporal slices -> 3/3/2.
+        # Agree on the rule with the CogVideoX probes and state it in the report.
+        num_chunks=3,
+        chunk_drop_first=False,
+        # Groups of matched possible/impossible videos for the paired
+        # surprise (probe_surprise*.csv): SceneIndex or scene.
+        pair_by="SceneIndex",
     )
 
     if config["mode"] not in gaussian_probe.MODES:

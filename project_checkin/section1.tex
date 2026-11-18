@@ -1,0 +1,59 @@
+\section{What are we doing?}
+\label{sec:what}
+
+Video diffusion models such as CogVideoX~\cite{yang2025cogvideox} produce convincing clips that still break basic physics. VideoREPA~\cite{zhang2025videorepa} addresses this with representation alignment~\cite{yu2025repa}: it fine-tunes CogVideoX with a \emph{Token Relation Distillation} (TRD) loss that matches the spatial and temporal token-similarity structure of DiT layer~18 to that of a frozen VideoMAEv2 encoder~\cite{wang2023videomaev2}, and reports better physical commonsense in the \emph{generated} videos. It also linear probes on Physion benchmark, \textbf{but we show a limitation in the probing process}. In general we ask:
+
+\begin{quote}\raggedright
+\emph{Does representation alignment increase the intuitive-physics information that is linearly decodable from a video diffusion model's internal activations, and how does the aligned model compare with self-supervised video encoders on the same benchmarks?}
+\end{quote}
+
+\paragraph{Models and probing protocol} We probe four frozen models (Table~\ref{tab:models}). For each generative model we extract features at every layer and ten stepped noise levels. There are two variants to the features:
+\begin{enumerate}
+    \item Mean-pooling across spatio-temporal dimension \cite{esmati2026invisible}. This reduces the feature to a single token with the feature dimension.
+    \item Mean pooling across spatial dimension and strided temporal pooling. This mean pools the features across the spatial dimensions but does a strided pooling with 4 channels along the 12 temporal slices of generative models latent features keeping alive 3 channels. The intuition behind is, physical concepts are more likely to be living on the temporal axis than spatial.
+\end{enumerate}
+
+\paragraph{SSL encoders.} For VideoMAEv2 we probe the exact checkpoint VideoREPA aligns to (ViT-B \texttt{vit\_b\_k710\_dl\_from\_giant}) and feed it as VideoREPA does: the 49 CogVideoX frames without the first, resized to $160\times240$, with the position embeddings interpolated, giving $24\times10\times15$ tokens whose 24 temporal tokens map two-to-one onto CogVideoX latent frames 1--12. Its last block is the TRD alignment target. For V-JEPA we use ViT-L/16 (EMA target encoder) at its training shape, 16 frames at $224^2$ ($8\times14\times14$ tokens). We record the pre-norm output of every block in a single forward pass and use the same scene split as for the generative models. The SSL features are cached per temporal slice, so both pooling variants come from one pass: averaging the slices gives the mean-pooled feature, and averaging contiguous groups gives three temporal chunks (8/8/8 for VideoMAEv2, 3/3/2 for V-JEPA). Table~\ref{tab:ssl} in the appendix summarizes both configurations.
+
+\begin{table}[t]
+\centering
+\small
+\caption{Models probed in this project.}
+\label{tab:models}
+\footnotesize\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{lll}
+\toprule
+Model & Training objective & Role \\
+\midrule
+CogVideoX-2B~\cite{yang2025cogvideox} & Denoising, latent DiT & Baseline \\
+VideoREPA-2B~\cite{zhang2025videorepa} & CogVideoX + TRD fine-tuning & Aligned model \\
+VideoMAEv2~\cite{wang2023videomaev2} & MAE + K710 fine-tune, distilled & VideoREPA teacher \\
+V-JEPA~\cite{bardes2024vjepa} & Latent feature prediction & SSL reference \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Benchmarks.} We use two complementary benchmarks (Table~\ref{tab:bench}). \emph{IntPhys~2}~\cite{bordes2025intphys2} is a violation-of-expectation benchmark: each scene comes as matched possible and impossible videos in photorealistic synthetic environments, and the impossible ones break object permanence, immutability, spatio-temporal continuity or solidity. Its main set has 1{,}012 videos from 253 scenes, and its authors report most models at chance while humans are near-perfect. \emph{Physion++}~\cite{tung2023physionpp} extends Physion~\cite{bear2021physion} with the same engine and testing procedure. Every video is physically valid and the task is to \emph{predict} whether two objects will come into contact, but the outcome depends on a latent property (mass, friction, elasticity or deformability) that can only be inferred from how objects move during an initial inference period. Across its nine scenarios with rigid bodies, soft bodies and fluids, all tested models fall far below humans.
+
+IntPhys~2 thus asks whether a representation encodes violations of object-level principles that are visible in the frames. Physion++ asks whether it supports \emph{forecasting} under hidden physical parameters, which is closer to what a world model must do. Physion's contact-prediction task is also the probe VideoREPA used to motivate alignment~\cite{zhang2025videorepa}, so Physion++ tests that motivation directly.
+
+\begin{table}[t]
+\centering
+\small
+\caption{How the two benchmarks differ.}
+\label{tab:bench}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{lll}
+\toprule
+ & IntPhys~2~\cite{bordes2025intphys2} & Physion++~\cite{tung2023physionpp} \\
+\midrule
+Question & Is this video possible? & What will happen next? \\
+Paradigm & Violation of expectation & Outcome prediction \\
+Physics & Permanence, immutability, & Mass, friction, \\
+ & continuity, solidity & elasticity, deformability \\
+Hidden properties & No & Yes, inferred from motion \\
+Impossible videos & Yes (half of each scene) & None \\
+Probe label & Possible / impossible & Contact / no contact \\
+\bottomrule
+\end{tabular}}
+\end{table}

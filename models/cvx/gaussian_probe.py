@@ -20,7 +20,21 @@ condition, for every (timestep, layer, train seed, test seed), then their
 mean and std per (timestep, layer) over the same-seed pairs (train seed ==
 test seed) and over the cross-seed pairs (train seed != test seed). The
 cosine similarity between the test activations of every pair of seeds,
-unrelated to the probes, goes to seed_cosine_similarity.csv.
+unrelated to the probes, goes to seed_cosine_similarity.csv. Every test
+video's probe score and surprise go to probe_scores.csv, and the paired
+(impossible vs possible) surprise metrics of surprise.py to
+probe_surprise.csv.
+
+Feature pooling (config feature_pooling, default "mean"):
+    mean    one (dim,) vector per video. Reads mean-pooled caches as is, or
+            averages the temporal slices of a time-pooled cache (identical
+            to the full token mean, as every slice has the same tokens).
+    chunks  needs a time-pooled (slices, dim) cache: the slices are split
+            into num_chunks contiguous groups (sizes differ by at most one,
+            larger first, e.g. 8 -> 3/3/2, 24 -> 8/8/8), optionally after
+            dropping the first slice (chunk_drop_first), and each group is
+            averaged. The (num_chunks, dim) result is flattened, so one
+            linear probe sees all chunks (report pooling variant 2).
 
 Settings are in the config inside main(). Probe checkpoints and both eval
 CSVs are written to output_dir.
@@ -39,6 +53,7 @@ from torch import nn
 from torch.utils.data import DataLoader, TensorDataset
 from tqdm.auto import tqdm
 
+from surprise import SKIPPED_WARNING_FRACTION, paired_surprise, skipped_fraction
 from utils import LOGGER, get_device
 
 # data.py lives at the codebase root. Appended so this directory's modules
@@ -70,6 +85,20 @@ CROSS_SEED = "cross_seed"
 # trained on a different split.
 SPLIT_KEYS = ("cached_data_root", "split", "train_subset_fraction", "split_seed")
 
+# How cached activations become probe features (see module docstring).
+FEATURE_POOLINGS = ("mean", "chunks")
+
+# Feature settings with their defaults; configs or checkpoints without them
+# (e.g. probes trained before they existed) use these. eval refuses a
+# checkpoint whose feature settings differ from the config.
+FEATURE_DEFAULTS = {"feature_pooling": "mean", "num_chunks": 3, "chunk_drop_first": False}
+
+# Cache poolings the probe can read.
+CACHE_POOLINGS = ("mean", "time")
+
+# Matched possible/impossible groups for the paired surprise.
+DEFAULT_PAIR_BY = "SceneIndex"
+
 
 class LinearProbe(nn.Module):
     """
@@ -92,19 +121,52 @@ class LinearProbe(nn.Module):
         return self.linear((x - self.mean) / self.std)
 
 
+def feature_setting(config: Dict[str, Any], key: str) -> Any:
+    """A feature_pooling / num_chunks / chunk_drop_first value, or its default."""
+    return config.get(key, FEATURE_DEFAULTS[key])
+
+
+def feature_suffix(config: Dict[str, Any]) -> str:
+    """
+    File-name suffix of the feature pooling: "" for mean (so mean probe and
+    output names are unchanged), e.g. "_chunks3" or "_chunks3_dropfirst".
+    """
+    if feature_setting(config, "feature_pooling") != "chunks":
+        return ""
+
+    suffix = f"_chunks{int(feature_setting(config, 'num_chunks'))}"
+
+    if feature_setting(config, "chunk_drop_first"):
+        suffix += "_dropfirst"
+
+    return suffix
+
+
 def probe_name(config: Dict[str, Any]) -> str:
-    """File stem of the probe, e.g. probe_t300_layer10_tr_seed_0."""
+    """
+    File stem of the probe, e.g. probe_t300_layer10_tr_seed_0, plus
+    feature_suffix, so chunk probes can share an output_dir with mean probes.
+    """
     return (
         f"probe_t{int(config['noising_timestep'])}_layer{int(config['layer'])}"
-        f"_tr_seed_{int(config['training_seed'])}"
+        f"_tr_seed_{int(config['training_seed'])}{feature_suffix(config)}"
     )
 
 
 def make_probe_config(
     config: Dict[str, Any], timestep: int, layer: int, seed: int
 ) -> Dict[str, Any]:
-    """config plus the noising_timestep, layer, and training_seed of one probe."""
-    return dict(config, noising_timestep=timestep, layer=layer, training_seed=seed)
+    """
+    config plus the noising_timestep, layer, and training_seed of one probe,
+    with the feature settings filled in.
+    """
+    return {
+        **{key: feature_setting(config, key) for key in FEATURE_DEFAULTS},
+        **config,
+        "noising_timestep": timestep,
+        "layer": layer,
+        "training_seed": seed,
+    }
 
 
 def probe_selection(config: Dict[str, Any]) -> Dict[str, List[int]]:
@@ -122,11 +184,7 @@ def load_split(
     """Read the cache metadata and split its videos into train and test."""
     df, cache_config = load_cache_metadata(config["cached_data_root"], config["split"])
 
-    if cache_config.get("pooling") != "mean":
-        raise ValueError(
-            f"Linear probes need mean-pooled (dim,) activations; this cache "
-            f"uses pooling={cache_config.get('pooling')!r}."
-        )
+    check_feature_pooling(config, cache_config)
 
     train_df, test_df = split_by_scene(
         df,
@@ -135,6 +193,68 @@ def load_split(
     )
 
     return train_df, test_df, cache_config
+
+
+def check_feature_pooling(config: Dict[str, Any], cache_config: Dict[str, Any]):
+    """Raise unless the config's feature pooling can be built from the cache."""
+    feature_pooling = feature_setting(config, "feature_pooling")
+    cache_pooling = cache_config.get("pooling")
+
+    if feature_pooling not in FEATURE_POOLINGS:
+        raise ValueError(
+            f"feature_pooling must be one of {FEATURE_POOLINGS}, got {feature_pooling!r}."
+        )
+
+    if cache_pooling not in CACHE_POOLINGS:
+        raise ValueError(
+            f"Linear probes need a mean- or time-pooled cache; this cache uses "
+            f"pooling={cache_pooling!r}."
+        )
+
+    if feature_pooling == "chunks" and cache_pooling != "time":
+        raise ValueError(
+            "feature_pooling='chunks' needs a time-pooled cache (pooling='time' "
+            f"in cache_features.py / cache_data.py); this cache uses {cache_pooling!r}."
+        )
+
+    if int(feature_setting(config, "num_chunks")) < 1:
+        raise ValueError("num_chunks must be at least 1.")
+
+
+def pool_features(
+    features: torch.Tensor,
+    cache_pooling: str,
+    config: Dict[str, Any],
+) -> torch.Tensor:
+    """
+    Turn cached activations (..., dim) [mean cache] or (..., slices, dim)
+    [time cache] into probe features (..., dim'), as set by feature_pooling
+    (see the module docstring). dim' is dim for mean, num_chunks * dim for
+    chunks.
+    """
+    if cache_pooling == "mean":
+        return features
+
+    feature_pooling = feature_setting(config, "feature_pooling")
+
+    if feature_pooling == "mean":
+        return features.mean(dim=-2)
+
+    if feature_setting(config, "chunk_drop_first"):
+        features = features[..., 1:, :]
+
+    num_chunks = int(feature_setting(config, "num_chunks"))
+    num_slices = features.shape[-2]
+
+    if num_chunks > num_slices:
+        raise ValueError(
+            f"num_chunks={num_chunks} exceeds the {num_slices} temporal slices "
+            "in the cache."
+        )
+
+    chunks = torch.tensor_split(features, num_chunks, dim=-2)
+
+    return torch.stack([chunk.mean(dim=-2) for chunk in chunks], dim=-2).flatten(-2)
 
 
 def load_features(
@@ -147,9 +267,10 @@ def load_features(
     desc: str,
 ) -> Tuple[CachedIntPhys2Dataset, torch.Tensor, torch.Tensor]:
     """
-    Read the selected activations of every video in df once. features is
-    float32 (videos, [timesteps,] [layers,] [seeds,] dim): a list keeps its
-    dimension, an int drops it. labels is (videos,).
+    Read the selected activations of every video in df once and pool them
+    into probe features (pool_features). features is float32 (videos,
+    [timesteps,] [layers,] [seeds,] dim'): a list keeps its dimension, an
+    int drops it. labels is (videos,).
     """
     dataset = CachedIntPhys2Dataset(
         df,
@@ -169,7 +290,7 @@ def load_features(
     features, labels = [], []
 
     for feature, label in tqdm(loader, desc=desc):
-        features.append(feature.float())
+        features.append(pool_features(feature.float(), cache_config["pooling"], config))
         labels.append(label)
 
     return dataset, torch.cat(features), torch.cat(labels)
@@ -424,13 +545,17 @@ def evaluate(config: Dict[str, Any]):
         str(paths[key])
         for key, checkpoint in checkpoints.items()
         if any(checkpoint["config"].get(k) != config[k] for k in SPLIT_KEYS)
+        or any(
+            feature_setting(checkpoint["config"], k) != feature_setting(config, k)
+            for k in FEATURE_DEFAULTS
+        )
     ]
 
     if mismatched:
         raise ValueError(
-            f"{len(mismatched)} probes were trained on a different split "
-            f"({', '.join(SPLIT_KEYS)} must match); retrain or match the "
-            f"config:\n" + "\n".join(mismatched)
+            f"{len(mismatched)} probes were trained on a different split or "
+            f"feature pooling ({', '.join(SPLIT_KEYS + tuple(FEATURE_DEFAULTS))} "
+            f"must match); retrain or match the config:\n" + "\n".join(mismatched)
         )
 
     device = get_device()
@@ -448,7 +573,10 @@ def evaluate(config: Dict[str, Any]):
         for condition in sorted(conditions.unique())
     }
 
-    rows, similarities = [], []
+    rows, similarities, video_scores = [], [], []
+    video_columns = dataset.metadata[
+        ["name", "SceneIndex", "scene", "condition", "label"]
+    ].reset_index(drop=True)
 
     for t_index, timestep in enumerate(timesteps):
         for l_index, layer in enumerate(layers):
@@ -489,6 +617,17 @@ def evaluate(config: Dict[str, Any]):
                         )
 
                     rows.append(row)
+
+                    video_scores.append(
+                        video_columns.assign(
+                            timestep=timestep,
+                            layer=layer,
+                            train_seed=train_seed,
+                            test_seed=test_seed,
+                            score=scores.numpy(),
+                            surprise=-scores.numpy(),
+                        )
+                    )
 
             similarity = seed_cosine_similarity(features[:, t_index, l_index])
 
@@ -582,6 +721,47 @@ def evaluate(config: Dict[str, Any]):
     similarities.to_csv(similarity_path, index=False)
     LOGGER.info("Saved seed cosine similarity to: %s", similarity_path)
 
+    write_surprise(pd.concat(video_scores, ignore_index=True), config, output_dir)
+
+
+def write_surprise(scores: pd.DataFrame, config: Dict[str, Any], output_dir: Path):
+    """
+    Save per-video probe scores (probe_scores.csv) and the paired surprise
+    metrics of surprise.py (probe_surprise.csv). File names get the chunk
+    suffix of probe_name, so mean and chunk evals can share output_dir.
+    """
+    suffix = feature_suffix(config)
+    pair_by = config.get("pair_by", DEFAULT_PAIR_BY)
+
+    columns = ["timestep", "layer", "train_seed", "test_seed"]
+    scores = scores[columns + [c for c in scores.columns if c not in columns]]
+    scores_path = output_dir / f"probe_scores{suffix}.csv"
+    scores.to_csv(scores_path, index=False)
+    LOGGER.info("Saved per-video probe scores to: %s", scores_path)
+
+    summary = paired_surprise(scores, columns, pair_by)
+    fraction = skipped_fraction(summary)
+
+    if fraction > SKIPPED_WARNING_FRACTION:
+        LOGGER.warning(
+            "%.0f%% of %s groups lack a possible or an impossible video; set "
+            "pair_by='scene' (or rerun surprise.py on %s with --pair_by scene).",
+            100 * fraction,
+            pair_by,
+            scores_path.name,
+        )
+
+    LOGGER.info(
+        "Paired surprise by %s (pair acc: surprise(impossible) > "
+        "surprise(possible)):\n%s",
+        pair_by,
+        summary.to_string(index=False, float_format="%.4f"),
+    )
+
+    surprise_path = output_dir / f"probe_surprise{suffix}.csv"
+    summary.to_csv(surprise_path, index=False)
+    LOGGER.info("Saved paired surprise to: %s", surprise_path)
+
 
 def main():
     config = dict(
@@ -614,6 +794,17 @@ def main():
         layers=[10, 18],
         # DataLoader workers that read the cache files.
         num_workers=1,
+
+        # features (see the module docstring)
+        # mean, or chunks (needs a time-pooled cache).
+        feature_pooling="mean",
+        # chunks only: number of temporal chunks, and whether to drop the
+        # first temporal slice (the first latent frame) before chunking.
+        num_chunks=3,
+        chunk_drop_first=False,
+        # Groups of matched possible/impossible videos for the paired
+        # surprise: SceneIndex or scene.
+        pair_by="SceneIndex",
     )
 
     if config["mode"] not in MODES:
