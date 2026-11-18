@@ -1,17 +1,16 @@
 #!/usr/bin/env python3
 
 """
-Video loading and preprocessing for the VideoMAE (v1) encoder.
+Video loading and preprocessing for the VideoMAEv2 encoder.
 
 Raw videos are handled as (batch, frames, 3, H, W) tensors, as in
 models/cvx/video_processing.py, and decoded the same way (diffusers'
-load_video with uniform frame sampling), so every model sees the same
-frames of every IntPhys2 video. The encoder takes pixel_values of shape
-(batch, frames, 3, resolution, resolution), ImageNet-normalized.
-
-Preprocessing is done here in torch rather than with the released
-processor: the checkpoints ship a legacy VideoMAEFeatureExtractor config,
-and doing it here keeps "resize" and "center_crop" explicit.
+load_video with uniform frame sampling). With the default num_frames 49 the
+sampled frames are exactly the ones CogVideoX sees. Following VideoREPA's
+teacher preprocessing, the first frame can be dropped (49 -> 48) and frames
+are resized bicubically and ImageNet-normalized. preprocess_video returns
+(batch, frames, 3, height, width); the encoder takes (batch, 3, frames,
+height, width), so get_activations.collect_activations permutes.
 """
 
 from typing import Optional
@@ -27,7 +26,8 @@ from utils import LOGGER
 TUBELET_SIZE = 2
 PATCH_SIZE = 16
 
-# Normalization in the released checkpoints' preprocessor_config.json.
+# Normalization VideoREPA applies before its VideoMAEv2 teacher (and the
+# VideoMAEv2 training transforms).
 IMAGENET_MEAN = (0.485, 0.456, 0.406)
 IMAGENET_STD = (0.229, 0.224, 0.225)
 
@@ -74,29 +74,29 @@ def load_video_tensor(
     return video
 
 
-def check_input_shape(num_frames: int, resolution: int):
-    """Raise unless the frames and resolution tile into whole tokens."""
-    if num_frames % TUBELET_SIZE != 0:
+def check_input_shape(frames: int, height: int, width: int):
+    """Raise unless the encoder frames and size tile into whole tokens."""
+    if frames % TUBELET_SIZE != 0:
         raise ValueError(
-            f"num_frames must be divisible by the tubelet size {TUBELET_SIZE}, "
-            f"got {num_frames}."
+            f"The encoder input must have a multiple of the tubelet size "
+            f"{TUBELET_SIZE} frames (after drop_first_frame), got {frames}."
         )
 
-    if resolution % PATCH_SIZE != 0:
+    if height % PATCH_SIZE != 0 or width % PATCH_SIZE != 0:
         raise ValueError(
-            f"resolution must be divisible by the patch size {PATCH_SIZE}, "
-            f"got {resolution}."
+            f"height and width must be divisible by the patch size "
+            f"{PATCH_SIZE}, got {height} x {width}."
         )
 
 
 def _resize(video: torch.Tensor, size) -> torch.Tensor:
-    """Bilinear resize of (batch, frames, 3, H, W) to size = (h, w)."""
+    """Bicubic resize of (batch, frames, 3, H, W) to size = (h, w)."""
     batch_size, num_frames = video.shape[:2]
 
     return F.interpolate(
         video.flatten(0, 1),
         size=size,
-        mode="bilinear",
+        mode="bicubic",
         align_corners=False,
         antialias=True,
     ).unflatten(0, (batch_size, num_frames))
@@ -104,23 +104,27 @@ def _resize(video: torch.Tensor, size) -> torch.Tensor:
 
 def preprocess_video(
     video: torch.Tensor,
-    resolution: int = 224,
+    height: int = 160,
+    width: int = 240,
     resize_mode: str = "resize",
+    drop_first_frame: bool = True,
 ) -> torch.Tensor:
     """
-    Convert a raw RGB video into VideoMAE encoder input.
+    Convert a raw RGB video into VideoMAEv2 encoder input.
 
     Args:
         video: (batch, frames, 3, H, W) tensor. uint8 values are treated as
             [0, 255]; floating-point values are treated as [0, 1].
-        resolution: Output side in pixels (square).
-        resize_mode: "resize" squashes the full frame to resolution x
-            resolution; "center_crop" resizes the short side to resolution
-            and center crops, as the released processor does.
+        height, width: Output size in pixels.
+        resize_mode: "resize" squashes the full frame to height x width;
+            "center_crop" scales the frame to cover height x width and
+            center crops.
+        drop_first_frame: Remove the first frame, as VideoREPA does before
+            its teacher (49 CogVideoX frames -> 48).
 
     Returns:
-        float32 tensor of shape (batch, frames, 3, resolution, resolution),
-        ImageNet-normalized.
+        float32 tensor of shape (batch, frames', 3, height, width),
+        ImageNet-normalized, with frames' = frames - drop_first_frame.
     """
     if video.ndim != 5 or video.shape[2] != 3:
         raise ValueError(
@@ -128,32 +132,35 @@ def preprocess_video(
             f"got {tuple(video.shape)}."
         )
 
-    check_input_shape(video.shape[1], resolution)
+    if drop_first_frame:
+        video = video[:, 1:]
+
+    check_input_shape(video.shape[1], height, width)
 
     if video.dtype == torch.uint8:
         video = video.float() / 255.0
     else:
         video = video.float()
 
-    height, width = video.shape[-2:]
+    in_height, in_width = video.shape[-2:]
 
     if resize_mode == "resize":
-        if (height, width) != (resolution, resolution):
-            video = _resize(video, (resolution, resolution))
+        if (in_height, in_width) != (height, width):
+            video = _resize(video, (height, width))
 
     elif resize_mode == "center_crop":
-        scale = resolution / min(height, width)
+        scale = max(height / in_height, width / in_width)
         new_size = (
-            max(resolution, round(height * scale)),
-            max(resolution, round(width * scale)),
+            max(height, round(in_height * scale)),
+            max(width, round(in_width * scale)),
         )
 
-        if new_size != (height, width):
+        if new_size != (in_height, in_width):
             video = _resize(video, new_size)
 
-        top = (new_size[0] - resolution) // 2
-        left = (new_size[1] - resolution) // 2
-        video = video[..., top : top + resolution, left : left + resolution]
+        top = (new_size[0] - height) // 2
+        left = (new_size[1] - width) // 2
+        video = video[..., top : top + height, left : left + width]
 
     else:
         raise ValueError(f"Unknown resize_mode {resize_mode!r}.")
@@ -162,3 +169,14 @@ def preprocess_video(
     std = torch.tensor(IMAGENET_STD).view(1, 1, 3, 1, 1)
 
     return ((video - mean) / std).contiguous()
+
+
+def load_and_preprocess(video_path: str, config) -> torch.Tensor:
+    """Decode, sample, and preprocess one video with a ModelConfig's settings."""
+    return preprocess_video(
+        load_video_tensor(video_path, num_frames=config.num_frames),
+        height=config.height,
+        width=config.width,
+        resize_mode=config.resize_mode,
+        drop_first_frame=config.drop_first_frame,
+    )

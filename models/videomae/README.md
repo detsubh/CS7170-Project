@@ -1,56 +1,82 @@
-# VideoMAE v1 (`models/videomae`)
+# VideoMAEv2 (`models/videomae`)
 
-These scripts run the CogVideoX IntPhys2 probing pipeline with the VideoMAE (v1)
-video encoder ([`MCG-NJU/videomae-*`](https://huggingface.co/MCG-NJU), native in
-`transformers` as `VideoMAEModel`). It is structured the same way as `models/vjepa2`.
+These scripts run the CogVideoX IntPhys2 probing pipeline with **VideoREPA's
+frozen teacher**: the VideoMAEv2 ViT-B checkpoint `vit_b_k710_dl_from_giant.pth`,
+which VideoREPA's TRD loss aligns CogVideoX's layer 18 to
+(`finetune/models/cogvideox_t2v_align/lora_trainer.py` in the VideoREPA repo).
+It is structured the same way as `models/vjepa1` and `models/vjepa2`. This folder
+previously held VideoMAE v1 (`MCG-NJU/videomae-base`); that version is in git
+history.
 
 | File | Role | CogVideoX counterpart |
 | --- | --- | --- |
-| `model_args.yaml` | Checkpoint, frames, resolution, resize mode, dtype, layers | `inference_args.yaml` + `act_args.yaml` |
-| `utils.py` | Config loading, device/dtype, model loading, input-shape check, encoder block lookup | `utils.py` |
-| `video_processing.py` | Same frame decoding/sampling as cvx; resize or center crop + ImageNet normalization | `video_processing.py` |
+| `model_args.yaml` | Checkpoint, arch, input protocol (frames, first-frame drop, size), resize mode, dtype, layers | `inference_args.yaml` + `act_args.yaml` |
+| `videomaev2_vit.py` | Vendored VideoMAEv2 ViT encoder (MIT, OpenGVLab) with VideoREPA's position-embedding interpolation | — |
+| `utils.py` | Config loading, device/dtype, checkpoint loading, encoder block lookup | `utils.py` |
+| `video_processing.py` | Same frame decoding/sampling as cvx; first-frame drop, bicubic resize, ImageNet normalization | `video_processing.py` |
 | `get_activations.py` | Encoder block outputs for one video → `features/layer_XX.pt` | `get_activations.py` |
 | `cache_features.py` | Encode IntPhys2 and cache pooled activations in the `data.py` format | `cache_data.py` (`fw_noised`) |
-| `probe.py` | Runs `models/cvx/gaussian_probe.py` with a VideoMAE config | `gaussian_probe.py` |
+| `probe.py` | Runs `models/cvx/gaussian_probe.py` with a VideoMAEv2 config | `gaussian_probe.py` |
 
 ## Checkpoint
 
-The default, `MCG-NJU/videomae-base`, is the **self-supervised** ViT-B, pretrained
-on Kinetics-400 with masked autoencoding. These checkpoints are saved as
-`VideoMAEForPreTraining`. `VideoMAEModel` loads only the encoder, and
-`transformers` logs the decoder weights as `UNEXPECTED`, which is expected.
-Avoid the `-finetuned-kinetics` / `-finetuned-ssv2` checkpoints unless you want
-features after supervised action-classification fine-tuning.
+```bash
+wget https://huggingface.co/OpenGVLab/VideoMAE2/resolve/main/distill/vit_b_k710_dl_from_giant.pth
+```
+
+Set `model.checkpoint_path` in `model_args.yaml`. The Hugging Face repo may ask
+you to accept its terms and log in (`huggingface-cli login`) first. No
+`transformers`, `timm` or VideoMAEv2 clone is needed: the encoder is defined in
+`videomaev2_vit.py`.
+
+**This is not a purely self-supervised model.** The VideoMAEv2 model zoo lists it
+under *Distillation*: a ViT-B distilled from a ViT-g that was pretrained with
+masked autoencoding and then **fine-tuned with labels on Kinetics-710**. It is the
+right model to probe as *VideoREPA's teacher*, but describe it in the report as
+"MAE-pretrained, supervised-fine-tuned, distilled", not as pure pixel prediction.
+
+The checkpoint's classification head (`fc_norm`, `head`) is skipped. Any other key
+that does not load, such as layer-scale `gamma_*` weights, raises an error.
+VideoREPA itself loads with `strict=False` and only prints mismatches.
+
+## Input protocol
+
+The defaults reproduce how VideoREPA feeds its teacher:
+
+| | VideoREPA protocol (default) | Native VideoMAEv2 |
+| --- | --- | --- |
+| Frames sampled | 49 (the CogVideoX frames) | 16 |
+| `drop_first_frame` | `True` → 48 frames | `False` |
+| Size | 160 × 240 (⅓ of 480 × 720) | 224 × 224 |
+| Token grid | 24 × 10 × 15 = 3600 | 8 × 14 × 14 = 1568 |
+| Position embeddings | interpolated (bicubic over space, then linear over time) | as pretrained |
+
+With the default protocol, the encoder sees exactly CogVideoX's frames 1–48, and its
+24 temporal tokens map 2:1 onto CogVideoX's latent frames 1–12. This makes features
+directly comparable with CogVideoX/VideoREPA activations, including for CKA, and
+`time` pooling gives 24 temporal tokens that split evenly into the report's 3
+temporal chunks (8 each). The cost is that 48 frames at 160 × 240 is outside the
+16 × 224 × 224 shape the teacher was trained on, which VideoREPA accepts as well.
+To report the native protocol instead, or in addition, change the four settings
+listed in `model_args.yaml` and use a separate `cache_root`.
+
+Other preprocessing follows VideoREPA: ImageNet mean/std and bicubic resizing.
+`resize_mode: resize` squashes the frame to the target size, keeping the whole field
+of view. `center_crop` scales to cover the target size and crops the center.
 
 ## Differences from the CogVideoX pipeline
 
-- **No VAE, noise or timestep.** The encoder sees clean pixels with no tube
-  masking (`bool_masked_pos=None`), so it encodes every token. To keep the
-  `(timesteps, layers, seeds)` cache layout, every activation is stored under a
-  placeholder timestep 0 and seed 0 (`t0_layer{l}_seed0`), so `data.py` and
-  `gaussian_probe.py` run unchanged. This means there is one probe per layer,
+- **No VAE, noise or timestep.** The encoder sees clean pixels with every token
+  visible. To keep the `(timesteps, layers, seeds)` cache layout, every activation
+  is stored under a placeholder timestep 0 and seed 0 (`t0_layer{l}_seed0`), so
+  `data.py` and `gaussian_probe.py` run unchanged. There is one probe per layer,
   and the cross-seed results are trivial. No latents are cached.
-- **Fixed input shape.** VideoMAE's position embeddings are a fixed sinusoidal
-  table, so `num_frames` and `resolution` must equal the checkpoint's (16 and
-  224). `load_model` raises if they differ.
-- **Tokens.** 16 frames at 224 px, tubelet 2 and patch 16, give
-  8 × 14 × 14 = 1568 tokens. There is no CLS token, so mean pooling covers every
-  token.
-- **Temporal coverage.** 16 frames are sampled uniformly over the *whole* clip,
-  like the other models. VideoMAE was pretrained on denser clips (stride 4 on
-  Kinetics, about 2 s), so on long IntPhys2 videos the frames are further apart
-  than in pretraining. Short, fast events can fall between sampled frames.
-- **Block outputs.** Hooks on `encoder.layer[i]` record the residual stream
-  before the final layer norm, which equals `hidden_states[i + 1]`. The forward
-  pass stops after the deepest requested block.
-- **Resizing.** `resize_mode: resize` (the default) squashes the full frame to a
-  square and keeps the whole field of view, like the cvx and vjepa2 scripts.
-  `resize_mode: center_crop` resizes the short side to 224, then center crops,
-  as VideoMAE's released processor does. It is done in torch here, because the
-  checkpoints ship a legacy feature-extractor config.
-- **Layers.** ViT-B has 12 blocks (0–11). Blocks 4 and 7 sit at the same
-  relative depth as CogVideoX's 10 and 18 of 30. The default sweep is
-  `[2, 4, 7, 9, 11]`. For `videomae-large` (24 blocks), use e.g. `[4, 8, 14, 20, 23]`.
+- **Block outputs.** Hooks on `blocks[i]` record the residual stream. There is no
+  final norm, so block 11 equals the features VideoREPA aligns to. The forward pass
+  stops after the deepest requested block.
+- **Layers.** ViT-B has 12 blocks (0–11), and all are cached by default. Block 11 is
+  the alignment target. Blocks 4 and 7 sit at the same relative depth as CogVideoX's
+  10 and 18 of 30.
 
 ## Usage
 
@@ -61,12 +87,8 @@ python cache_features.py                            # set data_root / cache_root
 python probe.py                                     # mode="train", then mode="eval"
 
 cd ../..
-python data.py --cache_root <videomae cache dir> --feature activations --timesteps 0 --layers 4 7
+python data.py --cache_root <videomaev2 cache dir> --feature activations --timesteps 0 --layers 4 11
 ```
-
-`model_args.yaml` sets `local_files_only: True`, so download the checkpoint
-first, e.g. `huggingface-cli download MCG-NJU/videomae-base`, or set it to
-`False` for the first run.
 
 Keep `train_subset_fraction` and `split_seed` in `probe.py` equal to the
 CogVideoX probe config, so every model is trained and tested on the same scenes.

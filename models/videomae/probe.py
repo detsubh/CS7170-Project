@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 
 """
-Train and evaluate possible-vs-impossible linear probes on the VideoMAE
+Train and evaluate possible-vs-impossible linear probes on the VideoMAEv2
 cache written by cache_features.py.
 
 This reuses models/cvx/gaussian_probe.py unchanged and only supplies a
-VideoMAE config: the cache has a single placeholder timestep and seed (0),
+VideoMAEv2 config: the cache has a single placeholder timestep and seed (0),
 so there is one probe per layer, and the cross-seed results and
 seed_cosine_similarity.csv are trivial.
 
@@ -51,13 +51,13 @@ def main():
         seeds=[NO_SEED],
         noising_timesteps=[NO_TIMESTEP],
         # cache_root of cache_features.py, holding <split>/.
-        cached_data_root=r"/scratch/de.t/7170/cached_data_videomae/",
+        cached_data_root=r"/scratch/de.t/7170/cached_data_videomaev2/",
         split="Main",
         # Same as the CogVideoX probes, so the scene split matches.
         train_subset_fraction=0.7,
         split_seed=42,
         # Subset of the cached layers.
-        layers=[2, 4, 7, 9, 11],
+        layers=list(range(12)),
         # DataLoader workers that read the cache files.
         num_workers=1,
     )

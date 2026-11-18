@@ -1,8 +1,14 @@
 #!/usr/bin/env python3
 
 """
-Shared helpers for the VideoMAE (v1) scripts: logging, YAML config loading,
+Shared helpers for the VideoMAEv2 scripts: logging, YAML config loading,
 device and dtype selection, and model loading.
+
+The encoder is the checkpoint VideoREPA aligns CogVideoX to,
+vit_b_k710_dl_from_giant.pth (VideoMAEv2 ViT-B distilled from the
+K710-fine-tuned ViT-g). It is not in transformers, so it is built from the
+vendored videomaev2_vit.py and loaded from the released .pth, as in
+VideoREPA's lora_trainer.py (VisionTransformer.from_pretrained).
 
 Mirrors models/cvx/utils.py. LOGGER and get_device keep the same names so
 probe.py can reuse models/cvx/gaussian_probe.py, whose `from utils import
@@ -10,6 +16,7 @@ LOGGER, get_device` resolves to this module when run from this directory.
 """
 
 import logging
+import re
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
@@ -23,31 +30,40 @@ logging.basicConfig(
     format="%(asctime)s | %(levelname)s | %(message)s",
 )
 
-LOGGER = logging.getLogger("videomae")
+LOGGER = logging.getLogger("videomaev2")
 
 DEFAULT_CONFIG_PATH = Path(__file__).with_name("model_args.yaml")
 
-# resize: squash the full frame to resolution x resolution (like the cvx
+# resize: squash the full frame to height x width (like the cvx
 # scripts, which resize to 720 x 480 without cropping).
-# center_crop: resize the short side, then center crop, as VideoMAE's
-# released processor does; this can cut off the frame edges.
+# center_crop: scale to cover height x width, then center crop; this can
+# cut off the frame edges.
 RESIZE_MODES = ("resize", "center_crop")
+
+# Checkpoint entries that belong to the classification head, which the
+# encoder does not use.
+HEAD_KEYS = re.compile(r"^(fc_norm|head)\.")
 
 
 @dataclass
 class ModelConfig:
     """Model and preprocessing settings, from the model section of the YAML."""
 
-    # Hugging Face model ID or local directory, e.g. MCG-NJU/videomae-base.
-    model_path: str = "MCG-NJU/videomae-base"
+    # Released checkpoint, e.g. vit_b_k710_dl_from_giant.pth.
+    checkpoint_path: str = ""
+    # vit_base (VideoREPA's teacher) or vit_small.
+    arch: str = "vit_base"
     dtype: str = "float32"
-    # Frames sampled uniformly per video. Must equal the checkpoint's
-    # num_frames (16): the position embeddings are a fixed table.
-    num_frames: int = 16
-    # Square input side in pixels. Must equal the checkpoint's image_size.
-    resolution: int = 224
+    # Frames sampled uniformly per video. 49 = the CogVideoX frames.
+    num_frames: int = 49
+    # Drop the first sampled frame, as VideoREPA does (49 -> 48), so the
+    # encoder's temporal tokens line up with CogVideoX's latent frames 1-12.
+    drop_first_frame: bool = True
+    # Encoder input size in pixels (divisible by 16). VideoREPA: 160 x 240,
+    # a third of CogVideoX's 480 x 720.
+    height: int = 160
+    width: int = 240
     resize_mode: str = "resize"
-    local_files_only: bool = False
     print_model_structure: bool = False
     # Input video for get_activations.py (from input.video_path).
     video_path: str = ""
@@ -58,7 +74,7 @@ class ActivationConfig:
     """Settings for get_activations.py, from the activations section."""
 
     features_dir: str = "./features"
-    layers: List[int] = field(default_factory=lambda: [2, 4, 7, 9, 11])
+    layers: List[int] = field(default_factory=lambda: list(range(12)))
 
 
 def load_yaml(config_path: str) -> Dict[str, Any]:
@@ -110,6 +126,9 @@ def load_model_config(config_path: str) -> ModelConfig:
             f"model.resize_mode must be one of {RESIZE_MODES}, "
             f"got {config.resize_mode!r}."
         )
+
+    if not config.checkpoint_path:
+        raise ValueError(f"Set model.checkpoint_path in {config_path}.")
 
     return config
 
@@ -169,32 +188,49 @@ def resolve_device_and_dtype(dtype_name: str) -> Tuple[str, torch.dtype]:
 
 
 def get_encoder_blocks(model: torch.nn.Module) -> torch.nn.ModuleList:
-    """The encoder's Transformer blocks (model.encoder.layer in VideoMAEModel)."""
+    """The encoder's Transformer blocks (model.blocks in videomaev2_vit)."""
     try:
-        return model.encoder.layer
+        return model.blocks
     except AttributeError as error:
         raise AttributeError(
-            "The loaded model does not expose 'encoder.layer'. Inspect "
+            "The loaded model does not expose 'blocks'. Inspect "
             "model.named_modules() and update get_encoder_blocks."
         ) from error
 
 
-def check_model_input(model, num_frames: int, resolution: int):
-    """
-    Raise unless num_frames and resolution match the checkpoint. VideoMAE's
-    sinusoidal position table is built for exactly
-    (num_frames / tubelet) x (image_size / patch)^2 tokens and is not
-    interpolated, so any other input shape fails or is mis-embedded.
-    """
-    model_config = model.config
+def encoder_frames(config: ModelConfig) -> int:
+    """Frames the encoder sees: num_frames, minus one if drop_first_frame."""
+    return config.num_frames - int(config.drop_first_frame)
 
-    if (num_frames, resolution) != (model_config.num_frames, model_config.image_size):
-        raise ValueError(
-            f"The checkpoint expects {model_config.num_frames} frames at "
-            f"{model_config.image_size} px, but the config asks for "
-            f"{num_frames} frames at {resolution} px. Set model.num_frames "
-            "and model.resolution to match."
+
+def load_encoder_state_dict(checkpoint_path: str) -> Dict[str, torch.Tensor]:
+    """
+    Encoder weights from a VideoMAEv2 .pth. The weights sit under 'module'
+    (distilled / fine-tuned models, keys may start with 'module.') or
+    'model' (ViT-g, keys may start with 'encoder.'), as handled in
+    VideoREPA's from_pretrained.
+    """
+    try:
+        checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+    except Exception as error:  # noqa: BLE001 - e.g. an argparse Namespace inside
+        LOGGER.warning(
+            "weights_only load failed (%s); retrying with weights_only=False. "
+            "Only do this for the official checkpoint.",
+            type(error).__name__,
         )
+        checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+
+    for entry, prefix in (("module", "module."), ("model", "encoder.")):
+        if entry in checkpoint:
+            return {
+                (key[len(prefix):] if key.startswith(prefix) else key): value
+                for key, value in checkpoint[entry].items()
+            }
+
+    raise KeyError(
+        f"{checkpoint_path} has neither a 'module' nor a 'model' entry; "
+        f"available keys: {sorted(checkpoint)}"
+    )
 
 
 def print_model_structure(model: torch.nn.Module):
@@ -210,38 +246,44 @@ def print_model_structure(model: torch.nn.Module):
 
 def load_model(config: ModelConfig):
     """
-    Load the VideoMAE encoder (VideoMAEModel) from a Hugging Face model ID or
-    local directory, in eval mode on the selected device. For the
-    self-supervised checkpoints (VideoMAEForPreTraining) only the encoder is
-    loaded; the decoder weights are skipped. Returns (model, device, dtype).
+    Build the VideoMAEv2 encoder and load the checkpoint, in eval mode on
+    the selected device. The classification head (fc_norm, head) in the
+    checkpoint is skipped. Returns (model, device, dtype).
     """
-    from transformers import VideoMAEModel
+    from videomaev2_vit import build_encoder
 
     device, dtype = resolve_device_and_dtype(config.dtype)
 
-    LOGGER.info("Loading model from: %s", config.model_path)
+    LOGGER.info("Loading %s from: %s", config.arch, config.checkpoint_path)
     LOGGER.info("Using dtype: %s", dtype)
     LOGGER.info("Using device: %s", device)
 
-    model = VideoMAEModel.from_pretrained(
-        config.model_path,
-        torch_dtype=dtype,
-        local_files_only=config.local_files_only,
-    )
-    model.to(device).eval()
+    model = build_encoder(config.arch)
+    state_dict = load_encoder_state_dict(config.checkpoint_path)
+    missing, unexpected = model.load_state_dict(state_dict, strict=False)
+    unexpected = [key for key in unexpected if not HEAD_KEYS.match(key)]
 
-    check_model_input(model, config.num_frames, config.resolution)
+    # VideoREPA loads with strict=False and only prints these; here any
+    # encoder weight that does not load is an error, so a layer-scale
+    # (gamma_*) or architecture mismatch cannot pass silently.
+    if missing or unexpected:
+        raise RuntimeError(
+            f"Checkpoint does not match {config.arch}: missing {missing}, "
+            f"unexpected {unexpected}."
+        )
 
-    model_config = model.config
+    model.to(device=device, dtype=dtype).eval()
+
     LOGGER.info(
-        "Encoder: %d blocks, hidden size %d, patch %s, tubelet %s, "
-        "%d frames at %d px",
+        "Encoder: %d blocks, hidden size %d, patch %d, tubelet %d | input "
+        "%d frames at %d x %d",
         len(get_encoder_blocks(model)),
-        model_config.hidden_size,
-        model_config.patch_size,
-        model_config.tubelet_size,
-        model_config.num_frames,
-        model_config.image_size,
+        model.embed_dim,
+        model.patch_size,
+        model.tubelet_size,
+        encoder_frames(config),
+        config.height,
+        config.width,
     )
 
     if config.print_model_structure:

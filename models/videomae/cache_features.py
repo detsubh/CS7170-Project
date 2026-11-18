@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 
 """
-Encode IntPhys2 videos once with the VideoMAE (v1) encoder and cache the pooled
-outputs of the chosen blocks with each video's label, condition, and scene,
-for linear probing. VideoMAE counterpart of models/cvx/cache_data.py (fw_noised);
+Encode IntPhys2 videos once with the VideoMAEv2 encoder (VideoREPA's teacher)
+and cache the pooled outputs of the chosen blocks with each video's label,
+condition, and scene, for linear probing. VideoMAEv2 counterpart of
+models/cvx/cache_data.py (fw_noised);
 the cache format is defined in data.py (codebase root), which reads it back.
 
-VideoMAE has no diffusion timestep or noise seed, so every activation is
+VideoMAEv2 has no diffusion timestep or noise seed, so every activation is
 stored on a single placeholder timestep and seed (both 0), keyed
 activation_key(0, layer, 0). That keeps the (timesteps, layers, seeds) layout
 data.py and gaussian_probe.py expect, so both run unchanged (see probe.py).
@@ -16,8 +17,9 @@ Raw metadata handling, the label mapping, resume, .tmp-then-rename saves,
 cache_config.json checks, and metadata.csv-written-last all match
 cache_data.py.
 
-Settings are in the config inside main(); model settings (model_path,
-num_frames, resolution, resize_mode, dtype) come from model_args.yaml.
+Settings are in the config inside main(); model settings (checkpoint_path,
+arch, num_frames, drop_first_frame, height, width, resize_mode, dtype) come
+from model_args.yaml.
 
     python cache_features.py
 """
@@ -33,8 +35,14 @@ from torch.utils.data import DataLoader, Dataset
 from tqdm.auto import tqdm
 
 from get_activations import collect_activations
-from utils import LOGGER, get_encoder_blocks, load_model, load_model_config
-from video_processing import check_input_shape, load_video_tensor, preprocess_video
+from utils import (
+    LOGGER,
+    encoder_frames,
+    get_encoder_blocks,
+    load_model,
+    load_model_config,
+)
+from video_processing import check_input_shape, load_and_preprocess
 
 # data.py lives at the codebase root. Appended so this directory's modules
 # (utils, ...) keep priority.
@@ -105,31 +113,19 @@ def load_raw_metadata(
 class RawVideoDataset(Dataset):
     """
     (video, index) pairs, decoded and preprocessed in DataLoader workers.
-    video is a float32 (frames, 3, resolution, resolution) tensor,
-    ImageNet-normalized.
+    video is a float32 (encoder frames, 3, height, width) tensor,
+    ImageNet-normalized, preprocessed with model_config's settings.
     """
 
-    def __init__(
-        self,
-        video_paths,
-        num_frames: int,
-        resolution: int,
-        resize_mode: str,
-    ):
+    def __init__(self, video_paths, model_config):
         self.video_paths = list(video_paths)
-        self.num_frames = num_frames
-        self.resolution = resolution
-        self.resize_mode = resize_mode
+        self.model_config = model_config
 
     def __len__(self) -> int:
         return len(self.video_paths)
 
     def __getitem__(self, index: int) -> Tuple[torch.Tensor, int]:
-        video = preprocess_video(
-            load_video_tensor(self.video_paths[index], num_frames=self.num_frames),
-            resolution=self.resolution,
-            resize_mode=self.resize_mode,
-        )[0]
+        video = load_and_preprocess(self.video_paths[index], self.model_config)[0]
 
         return video, index
 
@@ -168,15 +164,21 @@ def build_cache_config(config: Dict[str, Any], model_config) -> Dict[str, Any]:
             f"pooling must be one of {POOLINGS}, got {config['pooling']!r}."
         )
 
-    check_input_shape(model_config.num_frames, model_config.resolution)
+    check_input_shape(
+        encoder_frames(model_config), model_config.height, model_config.width
+    )
 
     return {
         "split": config["split"],
-        "model": "videomae",
-        "model_path": model_config.model_path,
+        "model": "videomaev2",
+        "checkpoint_path": model_config.checkpoint_path,
+        "arch": model_config.arch,
+        # Frames sampled per video; the encoder sees encoder_frames of them.
         "num_frames": model_config.num_frames,
-        "height": model_config.resolution,
-        "width": model_config.resolution,
+        "drop_first_frame": model_config.drop_first_frame,
+        "encoder_frames": encoder_frames(model_config),
+        "height": model_config.height,
+        "width": model_config.width,
         "resize_mode": model_config.resize_mode,
         "model_dtype": model_config.dtype,
         "dtype": "float16",
@@ -233,17 +235,12 @@ def encode_videos(
         "Tapping %d of %d encoder blocks: %s | %s pooling",
         len(cache_config["layers"]),
         len(blocks),
-        ", ".join(f"encoder.layer.{layer}" for layer in cache_config["layers"]),
+        ", ".join(f"blocks.{layer}" for layer in cache_config["layers"]),
         cache_config["pooling"],
     )
 
     loader = DataLoader(
-        RawVideoDataset(
-            todo["video_path"],
-            num_frames=cache_config["num_frames"],
-            resolution=cache_config["height"],
-            resize_mode=cache_config["resize_mode"],
-        ),
+        RawVideoDataset(todo["video_path"], model_config),
         batch_size=config["batch_size"],
         num_workers=config["num_workers"],
         shuffle=False,
@@ -328,20 +325,22 @@ def main():
         # Main or Debug (HeldOut has no labels).
         split="Main",
         # Cache written to <cache_root>/<split>; data.py reads it. Keep it
-        # separate from the CogVideoX cache.
-        cache_root=r"/scratch/de.t/7170/cached_data_videomae/",
-        # model_path, num_frames, resolution, resize_mode, and dtype.
+        # separate from the CogVideoX and VideoMAE v1 caches.
+        cache_root=r"/scratch/de.t/7170/cached_data_videomaev2/",
+        # checkpoint_path, arch, num_frames, drop_first_frame, height,
+        # width, resize_mode, and dtype.
         model_config=str(Path(__file__).with_name("model_args.yaml")),
         batch_size=2,
         # DataLoader workers that decode and preprocess videos.
         num_workers=2,
         # Re-encode every video and replace cache_config.json.
         overwrite=False,
-        # Encoder block indices. ViT-B has 12 (0-11), ViT-L 24 (0-23).
-        # 4 and 7 sit at the same relative depth as CogVideoX's 10 and 18
-        # of 30. One pass records all of them, so a sweep is cheap.
-        layers=[2, 4, 7, 9, 11],
-        # mean: (hidden,), time: (frames / 2, hidden), none: (tokens, hidden).
+        # Encoder block indices. ViT-B has 12 (0-11); all are cached, since
+        # one pass records them all. Block 11 is the VideoREPA alignment
+        # target; 4 and 7 sit at the relative depth of CogVideoX's 10 and 18.
+        layers=list(range(12)),
+        # mean: (hidden,), time: (encoder frames / 2, hidden) = (24, 768) by
+        # default, none: (tokens, hidden) = (3600, 768) by default.
         # gaussian_probe.py needs mean.
         pooling="mean",
     )

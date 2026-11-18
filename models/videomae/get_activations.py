@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 
 """
-VideoMAE (v1) encoder activations for a given input video.
+VideoMAEv2 encoder activations for a given input video.
 
-The video is sampled to num_frames, resized and normalized, and passed once
-through the encoder with no tube masking (every token is visible). Outputs
-of the selected encoder blocks are recorded; the forward pass stops after
-the deepest one. Unlike the CogVideoX version there is no VAE, noise,
-timestep, or prompt.
+The video is sampled to num_frames, optionally stripped of its first frame,
+resized and normalized as VideoREPA does for its teacher, and passed once
+through the encoder with every token visible. Outputs of the selected
+encoder blocks are recorded; the forward pass stops after the deepest one.
+Unlike the CogVideoX version there is no VAE, noise, timestep, or prompt.
 
 Model settings, the input video path (input.video_path), and the
 activation settings (features_dir, layers) are read from model_args.yaml.
@@ -19,8 +19,8 @@ From Python:
 
     from get_activations import collect_activations
 
-    result = collect_activations(model, pixel_values, layer_indices=[4, 7])
-    result.activations[14]  # (batch, tokens, hidden_size)
+    result = collect_activations(model, pixel_values, layer_indices=[4, 11])
+    result.activations[11]  # (batch, tokens, hidden_size)
 """
 
 import argparse
@@ -38,13 +38,13 @@ from utils import (
     load_model,
     load_model_config,
 )
-from video_processing import load_video_tensor, preprocess_video
+from video_processing import load_and_preprocess
 
 
 def get_module_output(output: Any) -> Optional[torch.Tensor]:
     """
-    Extract the hidden-states tensor from a block output. VideoMAELayer
-    returns a tensor in recent transformers and a tuple in older ones.
+    Extract the hidden-states tensor from a block output. The
+    videomaev2_vit Block returns a plain tensor; tuples are handled too.
     """
     if torch.is_tensor(output):
         return output
@@ -166,10 +166,11 @@ class ActivationResult:
 
 def token_grid_for(model, num_frames: int, height: int, width: int) -> Tuple[int, int, int]:
     """Token grid of the encoder for an input of the given shape."""
-    patch_size = getattr(model.config, "patch_size", 16)
-    tubelet_size = getattr(model.config, "tubelet_size", 2)
-
-    return (num_frames // tubelet_size, height // patch_size, width // patch_size)
+    return (
+        num_frames // model.tubelet_size,
+        height // model.patch_size,
+        width // model.patch_size,
+    )
 
 
 def collect_activations(
@@ -182,7 +183,7 @@ def collect_activations(
     Run the encoder on preprocessed video and record the selected blocks.
 
     Args:
-        model: A loaded VideoMAEModel.
+        model: A loaded videomaev2_vit.VisionTransformer (utils.load_model).
         pixel_values: (batch, frames, 3, H, W) from preprocess_video.
         layer_indices: Encoder block indices to record.
         save_dtype: dtype for stored activations; None keeps the model dtype.
@@ -194,8 +195,8 @@ def collect_activations(
         with ActivationRecorder(
             get_encoder_blocks(model), layer_indices, save_dtype=save_dtype
         ) as recorder:
-            # bool_masked_pos=None: no masking, all tokens are encoded.
-            model(pixel_values=pixel_values.to(device, dtype), bool_masked_pos=None)
+            # The encoder takes (batch, 3, frames, H, W).
+            model(pixel_values.permute(0, 2, 1, 3, 4).to(device, dtype))
 
     _, num_frames, _, height, width = pixel_values.shape
     token_grid = token_grid_for(model, num_frames, height, width)
@@ -206,7 +207,7 @@ def collect_activations(
             raise RuntimeError(
                 f"Layer {layer_id} has {activation.shape[1]} tokens, expected "
                 f"{num_tokens} for token grid {token_grid}. Check patch_size "
-                "and tubelet_size in the model config."
+                "and tubelet_size of the encoder."
             )
 
     return ActivationResult(activations=recorder.activations, token_grid=token_grid)
@@ -227,7 +228,7 @@ def save_activations(
         torch.save(
             {
                 "layer_id": layer_id,
-                "module_name": f"encoder.layer.{layer_id}",
+                "module_name": f"blocks.{layer_id}",
                 "token_grid": result.token_grid,
                 "shape": tuple(activation.shape),
                 "dtype": str(activation.dtype),
@@ -247,7 +248,7 @@ def save_activations(
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Extract VideoMAE encoder activations for one video."
+        description="Extract VideoMAEv2 encoder activations for one video."
     )
     parser.add_argument(
         "--config",
@@ -281,11 +282,7 @@ def main():
 
     model, _, dtype = load_model(config)
 
-    pixel_values = preprocess_video(
-        load_video_tensor(video_path, num_frames=config.num_frames),
-        resolution=config.resolution,
-        resize_mode=config.resize_mode,
-    )
+    pixel_values = load_and_preprocess(video_path, config)
 
     result = collect_activations(
         model, pixel_values, act_config.layers, save_dtype=dtype
@@ -294,7 +291,11 @@ def main():
     save_activations(
         result,
         act_config.features_dir,
-        metadata={"video_path": video_path, "model_path": config.model_path},
+        metadata={
+            "video_path": video_path,
+            "checkpoint_path": config.checkpoint_path,
+            "arch": config.arch,
+        },
     )
 
     LOGGER.info("Finished successfully.")

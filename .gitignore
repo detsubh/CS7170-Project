@@ -18,6 +18,8 @@ __pycache__/
 htmlcov/
 *.ipynb
 test.py
-*.yaml
+# *.yaml
 
 /project_checkin/
+
+/notes/

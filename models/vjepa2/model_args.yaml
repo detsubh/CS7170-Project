@@ -1,0 +1,33 @@
+input:
+  # Input video for get_activations.py. Can be overridden with --video_path.
+  video_path: ""
+
+model:
+  # Hugging Face model ID or local directory, e.g.
+  # facebook/vjepa2-vitl-fpc64-256  (ViT-L, 24 blocks, hidden 1024)
+  # facebook/vjepa2-vith-fpc64-256  (ViT-H, 32 blocks, hidden 1280)
+  # facebook/vjepa2-vitg-fpc64-256  (ViT-g, 40 blocks, hidden 1408)
+  # facebook/vjepa2-vitg-fpc64-384  (ViT-g at 384 px; set resolution: 384)
+  model_path: facebook/vjepa2-vitl-fpc64-256
+  # V-JEPA 2 was trained in bfloat16. Falls back to float32 on CPU.
+  dtype: bfloat16
+  # Frames sampled uniformly per video (divisible by 2). The checkpoints are
+  # trained with 64; 64 frames at 256 px is 32 x 16 x 16 = 8192 tokens.
+  num_frames: 64
+  # Square input side in pixels (divisible by 16).
+  resolution: 256
+  # resize: squash the full frame to resolution x resolution, keeping the
+  #   whole field of view (like the cvx scripts).
+  # processor: the released processor's short-side resize + center crop,
+  #   matching V-JEPA 2's own evaluation but cutting off the frame edges.
+  resize_mode: resize
+  # Do not access the network; require a local/cached model.
+  local_files_only: True
+  # Log the encoder block structure after loading.
+  print_model_structure: False
+
+activations:
+  # get_activations.py writes features_dir/layer_XX.pt.
+  features_dir: ./features
+  # Encoder block indices (ViT-L: 0-23).
+  layers: [4, 8, 14, 20, 23]
