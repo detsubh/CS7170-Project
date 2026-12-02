@@ -1,0 +1,111 @@
+recon:
+  # Videos and their captions, paired by index.
+  video_paths : 
+    - /courses/CS7170.202710/students/de.t/data/open-vid/part_108/c-hN6JsjfoI_7_0to548.mp4
+
+  captions :
+    - In the video, a man and a woman are in a kitchen, preparing food together. The man is wearing a green apron and has glasses on, while the woman is wearing a red shirt and a green glove. They are standing in front of a stove, which has a pot on it. The kitchen is well-equipped with various appliances and utensils, including a sink, a refrigerator, and a bowl. The man is gesturing towards the woman, possibly giving her instructions or showing her how to do something. The woman is looking at the man, indicating that she is paying attention to what he is saying. The overall atmosphere of the video is one of collaboration and learning, as the two individuals work together to prepare a meal.
+  
+  mode: approx_traj  # true_traj (build references) or approx_traj (compare methods)
+
+  # CFG is off for both inversion and reconstruction; must stay 1.0.
+  guidance_scale : 1.0
+
+  # ---- true_traj
+  # Naive DDIM inversion from t=0 to t=999. 1000 (or more) gives every
+  # training timestep: 999 steps, 1000 states.
+  true_trajectory_steps : 1000
+  true_trajectory_save_path: output/true_trajectory
+  # 1000 states of a 49-frame 480x720 latent: ~2.2 GB in float16, ~4.5 GB in float32.
+  true_trajectory_save_dtype : float16
+  # Skip videos whose reference file already exists.
+  overwrite_true_trajectory : False
+
+  # ---- approx_traj
+  approx_trajectory_steps : 100
+  approx_trajectory_save_path: output/approx_trajectory
+  # Any of: gaussian, euler, heun, fixed_point, ife.
+  methods : [fixed_point, ife]
+  # One fixed_point method per entry (iterations = NFE per step).
+  fixed_point_iterations : [2, 4]
+  # IFE first step: True uses the paper's Eq. 18 estimate, False feeds z_0.
+  ife_initial_estimate : True
+  # Seed of the single noise draw used by the gaussian method.
+  gaussian_seed : 0
+  # DDIM-sample each method's terminal latent on the same grid and score PSNR.
+  reconstruct_videos : True
+  save_recon_videos : True
+  # Also save each method's K+1 states (float16) per video.
+  save_approx_trajectories : False
+
+  # Model, resolution, frames, and fps settings (its guidance_scale is ignored).
+  inference_config : inference_args.yaml
+
+
+cache_data:
+  mode: inv_noised
+  model: 'CogVideoX-2b' # can take values 'Video-repa-2b' or 'CogVideoX-2b'
+  dataset : 'physion_pp' # can take values 'physion_pp' or 'phys2'
+
+  data_root: /courses/CS7170.202710/students/de.t/data/processed_physion_pp/
+  output_root: /courses/CS7170.202710/students/de.t/code/cached_data/physion_pp/
+  null_text_embedding_path: /courses/CS7170.202710/students/de.t/code/models/cvx/null_text_embedding.pt
+
+  batch_size: 1
+  num_workers: 2
+  overwrite: False
+  inference_config: inference_args.yaml
+  
+  fw_noised:
+    gaussian_seed: 0 # Seed of the single noise draw used by the gaussian method.
+    noise_timesteps: [0, 100, 200, 300, 400, 500, 600, 700, 800, 900]
+    # Transformer block indices.
+    layers: all
+    prompt: ""
+    # mean: (1920,) mean pooling over all tokens, 
+    # spatial_mean: (3, 1920) mean pooling over the 12 temporal frames of latent with the spatial_pooling_stride.
+    activation_pooling: [mean, spatial_mean]
+    spatial_pooling_stride : 4
+
+  
+  inv_noised:
+    #number of inversion steps till to reach complete gaussian noise (stride = 1000/inversion_steps)
+    inversion_steps : 100
+    method: ife
+    noise_level_steps : [0, 10, 20, 30, 40, 50, 60, 70, 80, 90]
+    # Transformer block indices.
+    layers: all
+    prompt: ""
+    # mean: (1920,) mean pooling over all tokens, 
+    # spatial_mean: (3, 1920) mean pooling over the 12 temporal frames of latent with the spatial_pooling_stride.
+    activation_pooling: [mean, spatial_mean]
+    spatial_pooling_stride : 4
+    
+
+preprocess_physion:
+  readout_data_root: D:\Studies\northeastern\Semester Materials\Fall 26\Multimodal Video\project\items\data\readout_data_physion
+  test_data_root: D:\Studies\northeastern\Semester Materials\Fall 26\Multimodal Video\project\items\data\test_data_physion
+  output_readout_data_root: D:\Studies\northeastern\Semester Materials\Fall 26\Multimodal Video\project\items\data\processed_physion_pp\readout_data
+  output_test_data_root: D:\Studies\northeastern\Semester Materials\Fall 26\Multimodal Video\project\items\data\processed_physion_pp\test_data
+  categories: ['mass_dominoes_pp', 'friction_collision_pp', 'deform_clothhit_pp']
+  overwrite: False
+
+probe:
+  data:
+    dataset: 'phys2' # can take values 'physion_pp' or 'phys2'
+    mode: 'inv_noised' # can take values 'inv_noised' or 'fw_noised'
+    model: 'CogVideoX-2b' # can take values 'CogVideoX-2b' or 'Video-repa-2b'
+    train_root: /courses/CS7170.202710/students/de.t/code/cached_data/phys2/ # subfolder should be model_mode
+    test_root: /courses/CS7170.202710/students/de.t/code/cached_data/phys2/ # None for phys2
+    result_output_root: /courses/CS7170.202710/students/de.t/items/probe_results
+    train_fraction: 0.75 # to be used only with phys2 dataset
+    train_test_split_seed: 42 # to be used only with phys2 dataset
+  train:
+    epochs: 200
+    batch_size: 256
+    num_workers: 2
+    overwrite: False
+    optimizer: Adam
+    learning_rate: 0.001
+    standardize: True
+  metrics: ['accuracy', 'precision', 'recall', 'f1', 'auroc']

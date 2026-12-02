@@ -8,8 +8,10 @@ Cache layout (this module owns the format; cache_latents.py imports it):
 
     <cache_root>/<split>/
         cache_config.json   encoding settings: num_frames, height, width,
-                            model_path, dtype, store_activations, timesteps,
-                            layers, seeds, prompt, pooling
+                            model (CogVideoX-2b or Video-repa-2b), model_path
+                            (+ transformer_path, transformer_subfolder for
+                            Video-repa-2b), dtype, store_activations,
+                            timesteps, layers, seeds, prompt, pooling
         metadata.csv        one row per cached video: name, SceneIndex,
                             scene, file_name, condition, type, label,
                             cache_file
@@ -28,19 +30,34 @@ Activations are read with any combination of timesteps, layers, and seeds
 Like indexing, None selects every cached value, a list selects those values
 in order, and a single int selects one value and drops that dimension.
 
-Inverse-noising caches (cache_data.py, mode inv_noised) use the same layout
-under <output_root>/<split>/, with noising: "inverse" in cache_config.json
-(plus method, inversion_steps, grid, noise_level_steps, step_timesteps,
-layers, prompt, activation_pooling, spatial_pooling_stride). Their
-videos/<name>.pt hold no latents, only
-    activations: {inverse_activation_key(step, layer, pooling): fp16}, one
-                 per combination of noise_level_steps x layers x
+Activation caches of cache_data.py (modes fw_noised and inv_noised) use the
+same layout under <output_root>/<model>_<mode>/<split>/ (e.g.
+CogVideoX-2b_fw_noised/Main). cache_config.json has split, num_frames,
+height, width, model, model_path (+ transformer_path,
+transformer_subfolder), dtype, layers, prompt, activation_pooling,
+spatial_pooling_stride, and noising:
+    "forward"   gaussian_seed, noise_timesteps
+    "inverse"   method, inversion_steps, ife_initial_estimate, grid,
+                noise_level_steps, step_timesteps
+Their videos/<name>.pt hold no latents, only
+    activations: {forward_activation_key(t, layer, pooling) or
+                  inverse_activation_key(step, layer, pooling): fp16}, one
+                 per combination of noise levels x layers x
                  activation_pooling
     label, condition, scene, SceneIndex, file_name
-Step k is the k-th network call of the inversion, made at timestep label
-step_timesteps[k] (= grid[k + 1]). Shapes: mean -> (1920,), spatial_mean ->
-((latent_frames - 1) / spatial_pooling_stride, 1920), e.g. (3, 1920). One
-combination is read with CachedInverseActivationDataset.
+cache_config.json also records dataset (phys2 or physion_pp) and
+frame_sampling (whole_video, or until_start_frame_for_prediction).
+Physion++ caches have two split dirs, readout_data and test_data (train
+the probe on readout, evaluate on test, instead of split_by_scene); their
+metadata.csv uses the same columns (name = video_name, condition =
+category, SceneIndex = scene = scenario_subfolder, type = readout/test)
+followed by start_frame_for_prediction, scenario_subfolder, copy, and
+pair_id, which load_cache_metadata ignores.
+For inverse noising, step k is the k-th network call of the inversion, made
+at timestep label step_timesteps[k] (= grid[k + 1]). Shapes: mean ->
+(1920,), spatial_mean -> ((latent_frames - 1) / spatial_pooling_stride,
+1920), e.g. (3, 1920). One combination is read with
+CachedNoisedActivationDataset.
 
 metadata.csv is written last, so a cache without it is incomplete. label is
 1 for possible and 0 for impossible. scene is the base SceneIndex (0, 0_1
@@ -81,8 +98,9 @@ METADATA_COLUMNS = [
 
 POOLINGS = ("mean", "time", "none")
 
-# Poolings of the inverse-noising (inv_noised) cache.
-INVERSE_POOLINGS = ("mean", "spatial_mean")
+# Poolings of cache_data.py's activation caches (fw_noised and inv_noised).
+ACTIVATION_POOLINGS = ("mean", "spatial_mean")
+INVERSE_POOLINGS = ACTIVATION_POOLINGS
 
 FEATURES = ("latents", "activations")
 
@@ -98,6 +116,18 @@ def activation_key(timestep: int, layer: int, seed: int) -> str:
 def inverse_activation_key(step: int, layer: int, pooling: str) -> str:
     """Key of one (noise level step, layer, pooling) inverse-noising activation."""
     return f"step{int(step)}_layer{int(layer)}_{pooling}"
+
+
+def forward_activation_key(timestep: int, layer: int, pooling: str) -> str:
+    """Key of one (noise timestep, layer, pooling) forward-noising activation."""
+    return f"t{int(timestep)}_layer{int(layer)}_{pooling}"
+
+
+# cache_config.json noising -> (its noise-level list, its key function).
+NOISINGS = {
+    "forward": ("noise_timesteps", forward_activation_key),
+    "inverse": ("noise_level_steps", inverse_activation_key),
+}
 
 
 def cache_dir_for(cache_root: Union[str, Path], split: str) -> Path:
@@ -298,12 +328,16 @@ class CachedIntPhys2Dataset(Dataset):
         return feature, torch.tensor(row["label"], dtype=torch.long)
 
 
-class CachedInverseActivationDataset(Dataset):
+class CachedNoisedActivationDataset(Dataset):
     """
-    (activation, label) pairs of one (step, layer, pooling) combination of
-    an inverse-noising cache; tensors stay fp16. label is 1 for possible and
-    0 for impossible. step is a noise_level_steps value (its timestep label
-    is config["step_timesteps"]), layer a cached block index, and pooling
+    (activation, label) pairs of one (level, layer, pooling) combination of
+    a cache_data.py activation cache; tensors stay fp16. label is 1 for
+    possible and 0 for impossible.
+
+    level is the noise level: a noise_timesteps value for a forward-noising
+    cache (noising: "forward"), or a noise_level_steps value for an
+    inverse-noising one (noising: "inverse"; its timestep label is
+    config["step_timesteps"]). layer is a cached block index and pooling
     one of config["activation_pooling"].
     """
 
@@ -311,15 +345,21 @@ class CachedInverseActivationDataset(Dataset):
         self,
         metadata: pd.DataFrame,
         config: Dict[str, Any],
-        step: int,
+        level: int,
         layer: int,
         pooling: str,
     ):
-        if config.get("noising") != "inverse":
-            raise ValueError("This cache was not built with inverse noising.")
+        noising = config.get("noising")
+
+        if noising not in NOISINGS:
+            raise ValueError(
+                f"Not an activation cache of cache_data.py (noising: {noising!r})."
+            )
+
+        levels_key, key_fn = NOISINGS[noising]
 
         for name, value, cached in [
-            ("step", int(step), config["noise_level_steps"]),
+            (levels_key, int(level), config[levels_key]),
             ("layer", int(layer), config["layers"]),
             ("pooling", pooling, config["activation_pooling"]),
         ]:
@@ -330,10 +370,10 @@ class CachedInverseActivationDataset(Dataset):
 
         self.metadata = metadata.reset_index(drop=True)
         self.config = config
-        self.step = int(step)
+        self.level = int(level)
         self.layer = int(layer)
         self.pooling = pooling
-        self.key = inverse_activation_key(step, layer, pooling)
+        self.key = key_fn(level, layer, pooling)
 
     def __len__(self) -> int:
         return len(self.metadata)
@@ -346,6 +386,10 @@ class CachedInverseActivationDataset(Dataset):
             cached["activations"][self.key],
             torch.tensor(row["label"], dtype=torch.long),
         )
+
+
+# Earlier name; level is then a noise_level_steps value.
+CachedInverseActivationDataset = CachedNoisedActivationDataset
 
 
 def make_dataloaders(

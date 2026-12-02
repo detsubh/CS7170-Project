@@ -27,24 +27,41 @@ SPATIAL_MULTIPLE = 16
 def load_video_tensor(
     video_path: str,
     num_frames: Optional[int] = None,
+    end_frame: Optional[int] = None,
 ) -> torch.Tensor:
     """
     Read a video file into a uint8 tensor of shape (1, frames, 3, H, W).
 
-    If num_frames is set, num_frames frames are sampled uniformly across the
-    whole video, always including the first and last frames.
+    If end_frame is set, the video is first trimmed to its frames
+    [0, end_frame), i.e. end_frame itself is excluded. If num_frames is set,
+    num_frames frames are then sampled uniformly across the (trimmed) video,
+    always including its first and last frames.
     """
     frames = load_video(video_path)
     total_frames = len(frames)
 
-    if num_frames is not None:
-        if total_frames < num_frames:
-            raise ValueError(
-                f"{video_path} has {total_frames} frames, "
-                f"but {num_frames} were requested."
+    if end_frame is not None:
+        end_frame = int(end_frame)
+
+        if end_frame > total_frames:
+            LOGGER.warning(
+                "%s has %d frames, fewer than end_frame=%d; using all of them.",
+                video_path,
+                total_frames,
+                end_frame,
             )
 
-        indices = np.linspace(0, total_frames - 1, num_frames).round().astype(int)
+        frames = frames[:end_frame]
+
+    if num_frames is not None:
+        if len(frames) < num_frames:
+            raise ValueError(
+                f"{video_path} has {len(frames)} frames"
+                + (f" before frame {end_frame}" if end_frame is not None else "")
+                + f", but {num_frames} were requested."
+            )
+
+        indices = np.linspace(0, len(frames) - 1, num_frames).round().astype(int)
         frames = [frames[i] for i in indices]
 
     array = np.stack([np.asarray(frame.convert("RGB")) for frame in frames])

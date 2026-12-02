@@ -1,38 +1,59 @@
 #!/usr/bin/env python3
 
 """
-Cache IntPhys2 features for linear probing. Two modes, selected by mode in
-the cache_data section of args.yaml. The cache format is defined in data.py
-(codebase root), which reads it back.
+Cache pooled Transformer activations of IntPhys2 videos for linear probing.
+Two modes, selected by mode in the cache_data section of args.yaml, which
+differ only in how each video's clean VAE latents are noised. The cache
+format is defined in data.py (codebase root), which reads it back.
 
 fw_noised
-    Encode every video once with the CogVideoX VAE and cache the fp16
-    latents with their label, condition, and scene. With store_activations,
-    each video's latents are also noised to every timesteps value with every
-    seeds value (forward Gaussian noising, q(x_t | x_0)) and passed through
-    the Transformer, and the outputs of layers are pooled (pooling) and
-    cached: one activation per (timestep, layer, seed), i.e. #timesteps x
-    #layers x #seeds per video. The noise generator is reset per video,
-    timestep, and seed, so all videos share the same draw for a seed
-    regardless of batch size or order.
+    Forward Gaussian noising, q(x_t | x_0): the latents are noised to every
+    noise_timesteps value t, z_t = sqrt(abar_t) z_0 + sqrt(1 - abar_t) eps,
+    and each z_t is passed once through the Transformer with label t. eps is
+    one draw per video from a generator seeded with gaussian_seed and reset
+    per video (independent of batching), shared by every timestep, as in
+    recon.py's gaussian method. One activation per (timestep, layer,
+    pooling), keyed t<t>_layer<l>_<pooling>.
 
 inv_noised
-    Encode every video, invert its latents with DDIM inversion (method:
-    ife, the Iteration-Free Fixed-Point Estimator of recon.py) on an
-    inversion_steps grid from t = 0 to t = 999, and cache only the pooled
-    Transformer activations (no latents). Activations of noise level step k
-    are tapped from IFE's own k-th network call, on (z_hat_k, label
-    grid[k + 1]); the inversion stops after the last requested step. layers
-    may be "all" (every Transformer block). Each tapped block output is
-    pooled on the GPU with every activation_pooling: mean -> (1920,);
-    spatial_mean drops the first of the 13 latent frames and averages each
-    chunk of spatial_pooling_stride frames over frames and space -> (3,
-    1920) for a stride of 4. One activation per (step, layer, pooling),
-    i.e. #noise_level_steps x #layers x #activation_pooling per video.
+    DDIM inversion (method: ife, the Iteration-Free Fixed-Point Estimator
+    of recon.py) on an inversion_steps grid from t = 0 to t = 999.
+    Activations of noise level step k are tapped from IFE's own k-th network
+    call, on (z_hat_k, label grid[k + 1]); the inversion stops after the
+    last requested step. One activation per (step, layer, pooling), keyed
+    step<k>_layer<l>_<pooling>.
+
+In both modes layers may be "all" (every Transformer block), only the
+activations are cached (no latents), and each tapped block output is pooled
+on the GPU with every activation_pooling: mean -> (1920,); spatial_mean
+drops the first of the 13 latent frames and averages each chunk of
+spatial_pooling_stride frames over frames and space -> (3, 1920) for a
+stride of 4. The cache goes to <output_root>/<model>_<mode>/<split>, e.g.
+<output_root>/CogVideoX-2b_fw_noised/Main.
+
+cache_data.dataset selects the videos:
+    phys2       IntPhys2: <data_root>/<split>/metadata.csv (split defaults to
+                Main), whole videos -> <output dir>/<split>.
+    physion_pp  Physion++ as written by preprocess_physion.py:
+                <data_root>/{readout_data,test_data}/<category>/videos/*.mp4
+                with <category>/metadata.csv. Each video is trimmed to its
+                frames before start_frame_for_prediction (the observable
+                part) and num_frames are sampled uniformly from those. Both
+                splits are cached in one pass (one model load, one loader)
+                but into separate split dirs, <output dir>/readout_data and
+                <output dir>/test_data. Their metadata.csv maps Physion++
+                onto the IntPhys2 columns (name = video_name, condition =
+                category, SceneIndex = scene = scenario_subfolder, type =
+                readout/test, label) plus start_frame_for_prediction,
+                scenario_subfolder, copy, pair_id.
+The cache files have the same format for both datasets.
+
+Shared settings (data_root, output_root, null_text_embedding_path,
+batch_size, num_workers, overwrite, inference_config, model, dataset) sit at
+the top of the cache_data section; a mode's own section overrides them.
 
 With an empty prompt (both modes), the T5 embedding of "" is read from
-null_text_embedding_path (default <output_root or cache_root>/
-null_text_embedding.pt). If that file is missing, only the text encoder is
+null_text_embedding_path (default <output_root>/null_text_embedding.pt). If that file is missing, only the text encoder is
 loaded, the embedding is encoded once and saved there, and the encoder is
 freed. The pipeline that runs the Transformer is loaded without the T5
 encoder and tokenizer. A non-empty prompt is encoded with T5 as before.
@@ -47,9 +68,16 @@ save cut off mid-write is redone on resume. The settings are written to
 cache_config.json up front and must match on a resume (set overwrite to
 rebuild). metadata.csv is written last.
 
-Settings are in args.yaml (cache_data.<mode>); model settings (model_path,
-num_frames, height, width) come from inference_args.yaml. split defaults to
-Main.
+cache_data.model selects the model for either mode: CogVideoX-2b
+(cvx_model_path) or Video-repa-2b, i.e. CogVideoX-2b
+(video_repa_base_model_path: VAE, T5, scheduler) with the fine-tuned
+VideoREPA transformer (video_repa_transformer_path / _subfolder). Both have
+the same 30-block Transformer and noise schedule, so caching is identical
+otherwise. cache_config.json records the model; a cache dir never mixes
+models (caches from before this setting count as CogVideoX-2b).
+
+Settings are in the cache_data section of args.yaml; model settings (model
+paths, num_frames, height, width) come from inference_args.yaml.
 
     python cache_data.py
 """
@@ -68,12 +96,19 @@ from torch.utils.data import DataLoader, Dataset
 from tqdm.auto import tqdm
 import yaml
 
-from diffusion import add_noise, encode_text, encode_video
-from get_activations import ActivationRecorder, collect_latent_activations
+from diffusers.utils.torch_utils import randn_tensor
+
+from diffusion import encode_text, encode_video
+from get_activations import ActivationRecorder
 from recon import CogVideoXODE, ife_states, timestep_grid
 from utils import (
+    COGVIDEOX_2B,
+    DEFAULT_MODEL,
     LOGGER,
     load_config_pipeline,
+    model_identity,
+    resolve_model,
+    text_encoder_path,
     load_inference_config,
     make_generator,
 )
@@ -84,15 +119,13 @@ from video_processing import load_video_tensor, preprocess_video
 sys.path.append(str(Path(__file__).resolve().parents[2]))
 
 from data import (  # noqa: E402
-    CACHE_ROOT,
+    ACTIVATION_POOLINGS,
     CONFIG_FILE,
-    INVERSE_POOLINGS,
     METADATA_COLUMNS,
     METADATA_FILE,
-    POOLINGS,
     VIDEOS_DIR,
-    activation_key,
     cache_dir_for,
+    forward_activation_key,
     inverse_activation_key,
     video_cache_file,
 )
@@ -107,6 +140,26 @@ LABELS = {"possible": 1, "impossible": 0}
 TMP_SUFFIX = ".tmp"
 
 DEFAULT_SPLIT = "Main"
+
+# Datasets (cache_data.dataset in args.yaml). Physion++ is cached from both
+# preprocessed splits jointly, each into its own split directory.
+PHYS2 = "phys2"
+PHYSION_PP = "physion_pp"
+DATASETS = (PHYS2, PHYSION_PP)
+DEFAULT_DATASET = PHYS2
+PHYSION_SPLITS = ("readout_data", "test_data")
+
+# metadata.csv columns written after METADATA_COLUMNS (data.py ignores them).
+EXTRA_COLUMNS = {
+    PHYS2: [],
+    PHYSION_PP: ["start_frame_for_prediction", "scenario_subfolder", "copy", "pair_id"],
+}
+
+# cache_config.json frame_sampling: frames the num_frames are sampled from.
+FRAME_SAMPLING = {
+    PHYS2: "whole_video",
+    PHYSION_PP: "until_start_frame_for_prediction",
+}
 
 # Files under a split directory that count as videos.
 VIDEO_EXTENSIONS = {".mp4", ".avi", ".mov", ".mkv", ".webm"}
@@ -125,6 +178,11 @@ def split_of(config: Dict[str, Any]) -> str:
     return config.get("split") or DEFAULT_SPLIT
 
 
+def model_of(config: Dict[str, Any]) -> str:
+    """The model to cache with (cache_data.model in args.yaml)."""
+    return resolve_model(config.get("model") or DEFAULT_MODEL)
+
+
 def type_to_label(video_type: str) -> int:
     """Map a type value such as 1_Possible or 2_Impossible to 1 or 0."""
     outcome = video_type.split("_", 1)[-1].strip().lower()
@@ -135,33 +193,31 @@ def type_to_label(video_type: str) -> int:
     return LABELS[outcome]
 
 
-def load_raw_metadata(
-    data_root: Union[str, Path] = None,
-    split: str = DEFAULT_SPLIT,
+def dataset_of(config: Dict[str, Any]) -> str:
+    """The dataset to cache (cache_data.dataset in args.yaml)."""
+    dataset = str(config.get("dataset") or DEFAULT_DATASET).strip().lower()
+
+    if dataset not in DATASETS:
+        raise ValueError(f"dataset must be one of {DATASETS}, got {dataset!r}.")
+
+    return dataset
+
+
+def check_videos_listed(
+    df: pd.DataFrame,
+    search_dir: Path,
+    metadata_path: Path,
 ) -> pd.DataFrame:
     """
-    Read <data_root>/<split>/metadata.csv and add the label, base scene,
-    full video path, and cache file of every row.
-
-    Every video file under <data_root>/<split> (any depth, VIDEO_EXTENSIONS)
-    must be listed in metadata.csv. Rows whose video is not on disk are
-    dropped (logged), so only the videos present are cached.
+    Every video file under search_dir (any depth, VIDEO_EXTENSIONS) must be
+    listed in df (by video_path), else ValueError. Rows whose video is not
+    on disk are dropped (logged), so only the videos present are cached.
     """
-    split_dir = Path(data_root) / split
-    metadata_path = split_dir / "metadata.csv"
-    df = pd.read_csv(metadata_path, dtype=str)[RAW_COLUMNS]
-
-    df["label"] = df["type"].map(type_to_label)
-    # 0_1, 0_2 are regenerations of scene 0.
-    df["scene"] = df["SceneIndex"].str.split("_").str[0]
-    df["video_path"] = [str(split_dir / name) for name in df["file_name"]]
-    df["cache_file"] = df["name"].map(video_cache_file)
-
     # Normalized so "a/./b.mp4" and "a/b.mp4" compare equal.
     listed = {os.path.normpath(path) for path in df["video_path"]}
     on_disk = {
         os.path.normpath(str(path))
-        for path in split_dir.rglob("*")
+        for path in search_dir.rglob("*")
         if path.suffix.lower() in VIDEO_EXTENSIONS and path.is_file()
     }
 
@@ -169,7 +225,7 @@ def load_raw_metadata(
 
     if unlisted:
         raise ValueError(
-            f"{len(unlisted)} videos in {split_dir} are not listed in "
+            f"{len(unlisted)} videos in {search_dir} are not listed in "
             f"{metadata_path}, e.g. {unlisted[0]}"
         )
 
@@ -183,27 +239,167 @@ def load_raw_metadata(
             num_missing,
             len(df),
             metadata_path,
-            split_dir,
+            search_dir,
             df.loc[~is_present, "video_path"].iloc[0],
         )
         df = df[is_present].reset_index(drop=True)
 
     if df.empty:
         raise FileNotFoundError(
-            f"None of the videos listed in {metadata_path} are in {split_dir}."
+            f"None of the videos listed in {metadata_path} are in {search_dir}."
         )
 
     return df
 
 
+def load_raw_metadata(
+    data_root: Union[str, Path] = None,
+    split: str = DEFAULT_SPLIT,
+) -> pd.DataFrame:
+    """
+    IntPhys2: read <data_root>/<split>/metadata.csv and add the label, base
+    scene, full video path, cache file, and end_frame (None: whole video) of
+    every row. Videos are checked with check_videos_listed.
+    """
+    split_dir = Path(data_root) / split
+    metadata_path = split_dir / "metadata.csv"
+    df = pd.read_csv(metadata_path, dtype=str)[RAW_COLUMNS]
+
+    df["label"] = df["type"].map(type_to_label)
+    # 0_1, 0_2 are regenerations of scene 0.
+    df["scene"] = df["SceneIndex"].str.split("_").str[0]
+    df["video_path"] = [str(split_dir / name) for name in df["file_name"]]
+    df["cache_file"] = df["name"].map(video_cache_file)
+    df["end_frame"] = None
+
+    return check_videos_listed(df, split_dir, metadata_path)
+
+
+def load_physion_metadata(
+    data_root: Union[str, Path],
+    split: str,
+) -> pd.DataFrame:
+    """
+    Physion++ (output of preprocess_physion.py): read every
+    <data_root>/<split>/<category>/metadata.csv and map it onto
+    METADATA_COLUMNS (name = video_name, file_name =
+    <category>/videos/<video_name>.mp4, condition = category, SceneIndex =
+    scene = scenario_subfolder, type = readout/test, label), plus
+    PHYSION_EXTRA_COLUMNS, video_path, cache_file, and end_frame =
+    start_frame_for_prediction (frames before it are observable; empty, for
+    a scenario without a curtain, means the whole video).
+
+    A category folder without metadata.csv is incomplete (preprocess_physion
+    writes it last) and skipped with a warning. Videos are checked per
+    category with check_videos_listed.
+    """
+    split_dir = Path(data_root) / split
+    category_dirs = sorted(path for path in split_dir.iterdir() if path.is_dir())
+    frames = []
+
+    for category_dir in category_dirs:
+        metadata_path = category_dir / "metadata.csv"
+
+        if not metadata_path.is_file():
+            LOGGER.warning(
+                "Skipping %s: no metadata.csv (incomplete preprocessing).",
+                category_dir,
+            )
+            continue
+
+        raw = pd.read_csv(metadata_path, dtype=str, keep_default_na=False)
+        category = category_dir.name
+
+        df = pd.DataFrame(
+            {
+                "name": raw["video_name"],
+                "SceneIndex": raw["scenario_subfolder"],
+                "scene": raw["scenario_subfolder"],
+                "file_name": [
+                    f"{category}/{VIDEOS_DIR}/{name}.mp4" for name in raw["video_name"]
+                ],
+                "condition": category,
+                "type": split.split("_", 1)[0],
+                "label": raw["label"].astype(int),
+                "start_frame_for_prediction": raw["start_frame_for_prediction"],
+                "scenario_subfolder": raw["scenario_subfolder"],
+                "copy": raw["copy"] if "copy" in raw else "",
+                "pair_id": raw["pair_id"] if "pair_id" in raw else "",
+            }
+        )
+        df["video_path"] = [str(split_dir / name) for name in df["file_name"]]
+        df["cache_file"] = df["name"].map(video_cache_file)
+        df["end_frame"] = [
+            int(value) if str(value).strip() else None
+            for value in df["start_frame_for_prediction"]
+        ]
+
+        frames.append(
+            check_videos_listed(df, category_dir / VIDEOS_DIR, metadata_path)
+        )
+
+    if not frames:
+        raise FileNotFoundError(f"No preprocessed Physion++ categories in {split_dir}.")
+
+    df = pd.concat(frames, ignore_index=True)
+    duplicated = df["name"][df["name"].duplicated()].unique()
+
+    if len(duplicated):
+        raise ValueError(
+            f"{len(duplicated)} video names repeat in {split_dir}, e.g. "
+            f"{duplicated[0]}; cache files are named after them."
+        )
+
+    whole = int(df["end_frame"].isna().sum())
+
+    if whole:
+        LOGGER.warning(
+            "%s: %d videos have no start_frame_for_prediction; using the whole "
+            "video for them.",
+            split,
+            whole,
+        )
+
+    return df
+
+
+def load_dataset_splits(config: Dict[str, Any]) -> Dict[str, pd.DataFrame]:
+    """
+    {split name: videos to cache} for the configured dataset. Every frame has
+    METADATA_COLUMNS, the dataset's EXTRA_COLUMNS, video_path, cache_file,
+    and end_frame (None: whole video).
+    """
+    dataset = dataset_of(config)
+
+    if dataset == PHYSION_PP:
+        return {
+            split: load_physion_metadata(config["data_root"], split)
+            for split in PHYSION_SPLITS
+        }
+
+    split = split_of(config)
+    return {split: load_raw_metadata(config["data_root"], split)}
+
+
 class RawVideoDataset(Dataset):
     """
     (video, index) pairs, decoded and preprocessed in DataLoader workers.
-    video is a float32 (3, frames, height, width) tensor in [-1, 1].
+    video is a float32 (3, frames, height, width) tensor in [-1, 1]. With an
+    end_frame, only the frames before it are sampled from.
     """
 
-    def __init__(self, video_paths, num_frames: int, height: int, width: int):
+    def __init__(
+        self,
+        video_paths,
+        num_frames: int,
+        height: int,
+        width: int,
+        end_frames: Optional[Sequence[Optional[int]]] = None,
+    ):
         self.video_paths = list(video_paths)
+        self.end_frames = (
+            list(end_frames) if end_frames is not None else [None] * len(self.video_paths)
+        )
         self.num_frames = num_frames
         self.height = height
         self.width = width
@@ -212,8 +408,14 @@ class RawVideoDataset(Dataset):
         return len(self.video_paths)
 
     def __getitem__(self, index: int) -> Tuple[torch.Tensor, int]:
+        end_frame = self.end_frames[index]
+
         video = preprocess_video(
-            load_video_tensor(self.video_paths[index], num_frames=self.num_frames),
+            load_video_tensor(
+                self.video_paths[index],
+                num_frames=self.num_frames,
+                end_frame=None if pd.isna(end_frame) else int(end_frame),
+            ),
             height=self.height,
             width=self.width,
         )[0]
@@ -232,6 +434,7 @@ def make_video_loader(
             num_frames=cache_config["num_frames"],
             height=cache_config["height"],
             width=cache_config["width"],
+            end_frames=todo["end_frame"],
         ),
         batch_size=config["batch_size"],
         num_workers=config["num_workers"],
@@ -279,16 +482,21 @@ def token_grid_for(transformer, latents: torch.Tensor) -> Tuple[int, int, int]:
 # ---------------------------------------------------------------------------
 
 
-def load_null_prompt_embeds(path: Union[str, Path], inference_config) -> torch.Tensor:
+def load_null_prompt_embeds(
+    path: Union[str, Path],
+    inference_config,
+    model: str = DEFAULT_MODEL,
+) -> torch.Tensor:
     """
     The (1, 226, 4096) T5 embedding of the empty prompt, on the CPU. Read
-    from path; if the file is missing, the text encoder alone is loaded
-    once to encode it, the result is saved to path, and the encoder freed.
+    from path; if the file is missing, the model's text encoder alone is
+    loaded once to encode it, the result is saved to path, and the encoder
+    freed. Both models share the CogVideoX-2b T5 encoder.
     """
     path = Path(path)
     expected = {
         "prompt": "",
-        "model_path": inference_config.model_path,
+        "model_path": text_encoder_path(inference_config, model),
         "max_sequence_length": NULL_TEXT_SEQ_LEN,
     }
 
@@ -299,6 +507,18 @@ def load_null_prompt_embeds(path: Union[str, Path], inference_config) -> torch.T
             for key, value in expected.items()
             if saved.get(key) != value
         }
+
+        # Only the source differs, e.g. THUDM/CogVideoX-2b vs
+        # zai-org/CogVideoX-2b (the same T5): use it, but say so.
+        source = mismatched.pop("model_path", None)
+
+        if source is not None:
+            LOGGER.warning(
+                "%s was encoded with the T5 of %s, not %s; using it "
+                "(CogVideoX-2b and VideoREPA-2b share one T5 encoder).",
+                path,
+                *source,
+            )
 
         if mismatched:
             raise ValueError(
@@ -319,7 +539,7 @@ def load_null_prompt_embeds(path: Union[str, Path], inference_config) -> torch.T
 
     # Only the tokenizer and T5 encoder (and the scheduler) are loaded.
     pipe, _, _ = load_config_pipeline(
-        inference_config, skip_components=TEXT_ONLY_SKIP
+        inference_config, skip_components=TEXT_ONLY_SKIP, model=model
     )
 
     with torch.inference_mode():
@@ -365,29 +585,27 @@ def prepare_prompt_embeds(
     config: Dict[str, Any],
     inference_config,
     batch_size: int,
-    needs_text: bool = True,
 ) -> Tuple[Optional[torch.Tensor], Tuple[str, ...]]:
     """
     Text conditioning to use before the main pipeline is loaded:
     (prompt_embeds, skip_components) for load_config_pipeline.
 
-    Without text (needs_text False), or with an empty prompt, the T5
-    encoder is skipped; an empty prompt gives the cached null-text
+    An empty prompt skips the T5 encoder and gives the cached null-text
     embedding (null_text_embedding_path, by default
-    <output_root or cache_root>/null_text_embedding.pt) repeated to
-    (batch_size, 226, 4096). A non-empty prompt returns (None, ()): the
-    pipeline keeps T5 and encodes it (see resolve_prompt_embeds).
+    <output_root>/null_text_embedding.pt, shared by all models and modes)
+    repeated to (batch_size, 226, 4096). A non-empty prompt returns
+    (None, ()): the pipeline keeps T5 and encodes it (see
+    resolve_prompt_embeds).
     """
-    if not needs_text:
-        return None, TEXT_COMPONENTS
-
     if config.get("prompt"):
         return None, ()
 
     path = config.get("null_text_embedding_path") or (
-        Path(config.get("output_root") or config["cache_root"]) / NULL_TEXT_FILE
+        Path(config["output_root"]) / NULL_TEXT_FILE
     )
-    prompt_embeds = load_null_prompt_embeds(path, inference_config)
+    prompt_embeds = load_null_prompt_embeds(
+        path, inference_config, model=model_of(config)
+    )
 
     return prompt_embeds.repeat(batch_size, 1, 1), TEXT_COMPONENTS
 
@@ -416,128 +634,16 @@ def resolve_prompt_embeds(
     )
 
 
+
+
 # ---------------------------------------------------------------------------
-# Mode: fw_noised
+# Cache directory and split runner (both modes)
 # ---------------------------------------------------------------------------
 
 
-def pool_activation(
-    activation: torch.Tensor,
-    token_grid: Tuple[int, int, int],
-    pooling: str,
-) -> torch.Tensor:
-    """
-    Pool (batch, tokens, dim) block outputs: mean -> (batch, dim), time ->
-    (batch, latent_frames, dim), none -> unchanged. Tokens are ordered
-    (frames, rows, cols) as in token_grid.
-    """
-    if pooling == "none":
-        return activation
-
-    # Average in float32, store in fp16.
-    activation = activation.float()
-
-    if pooling == "mean":
-        pooled = activation.mean(dim=1)
-    else:
-        pooled = activation.unflatten(1, (token_grid[0], -1)).mean(dim=2)
-
-    return pooled.half()
-
-
-def batch_activations(
-    pipe,
-    latents: torch.Tensor,
-    prompt_embeds: torch.Tensor,
-    cache_config: Dict[str, Any],
-    device: str,
-) -> Dict[str, torch.Tensor]:
-    """
-    Pooled activations of one batch of clean latents at every configured
-    (timestep, layer, seed), keyed by activation_key with a leading batch
-    dim. One Transformer pass per (timestep, seed) records all layers.
-    """
-    activations = {}
-    batch_size = latents.shape[0]
-
-    for timestep in cache_config["timesteps"]:
-        timesteps = torch.full(
-            (batch_size,), timestep, dtype=torch.long, device=latents.device
-        )
-
-        for seed in cache_config["seeds"]:
-            # One generator per video so its noise doesn't depend on batching.
-            noisy_latents = torch.cat(
-                [
-                    add_noise(
-                        pipe.scheduler,
-                        latents[i : i + 1],
-                        timestep,
-                        generator=make_generator(device, seed),
-                    )[0]
-                    for i in range(batch_size)
-                ]
-            )
-
-            result = collect_latent_activations(
-                pipe,
-                noisy_latents,
-                timesteps,
-                cache_config["layers"],
-                prompt_embeds[:batch_size],
-                height=cache_config["height"],
-                width=cache_config["width"],
-                save_dtype=torch.float16,
-            )
-
-            for layer in cache_config["layers"]:
-                activations[activation_key(timestep, layer, seed)] = pool_activation(
-                    result.activations[layer],
-                    result.token_grid,
-                    cache_config["pooling"],
-                )
-
-    return activations
-
-
-def build_cache_config(
-    config: Dict[str, Any],
-    inference_config,
-) -> Dict[str, Any]:
-    """Settings that define the cache contents; written to cache_config.json."""
-    cache_config = {
-        "split": split_of(config),
-        "num_frames": inference_config.num_frames,
-        "height": inference_config.height,
-        "width": inference_config.width,
-        "model_path": inference_config.model_path,
-        "dtype": "float16",
-        "store_activations": bool(config["store_activations"]),
-        "timesteps": [],
-        "layers": [],
-        "seeds": [],
-        "prompt": None,
-        "pooling": None,
-    }
-
-    if config["store_activations"]:
-        if not all(config.get(key) for key in ("timesteps", "layers", "seeds")):
-            raise ValueError("store_activations needs timesteps, layers, and seeds.")
-
-        if config["pooling"] not in POOLINGS:
-            raise ValueError(
-                f"pooling must be one of {POOLINGS}, got {config['pooling']!r}."
-            )
-
-        cache_config.update(
-            timesteps=sorted({int(timestep) for timestep in config["timesteps"]}),
-            layers=sorted({int(layer) for layer in config["layers"]}),
-            seeds=sorted({int(seed) for seed in config["seeds"]}),
-            prompt=config["prompt"] or "",
-            pooling=config["pooling"],
-        )
-
-    return cache_config
+def output_dir_for(config: Dict[str, Any]) -> Path:
+    """<output_root>/<model>_<mode>: one model's cache root for one mode."""
+    return Path(config["output_root"]) / f"{model_of(config)}_{config['mode']}"
 
 
 def prepare_cache_dir(
@@ -555,12 +661,17 @@ def prepare_cache_dir(
         with open(config_path, "r", encoding="utf-8") as file:
             existing = json.load(file)
 
+        # Caches written before model / dataset selection existed are
+        # CogVideoX-2b IntPhys2 caches of whole videos.
+        existing.setdefault("model", COGVIDEOX_2B)
+        existing.setdefault("dataset", PHYS2)
+        existing.setdefault("frame_sampling", FRAME_SAMPLING[PHYS2])
+
         if existing != cache_config:
             raise ValueError(
                 f"{config_path} was built with different settings:\n"
                 f"  cached:  {existing}\n  current: {cache_config}\n"
-                "Use another cache_root/output_root or set overwrite=True to "
-                "rebuild."
+                "Use another output_root or set overwrite=True to rebuild."
             )
 
     (split_dir / VIDEOS_DIR).mkdir(parents=True, exist_ok=True)
@@ -569,144 +680,75 @@ def prepare_cache_dir(
         json.dump(cache_config, file, indent=2)
 
 
-def encode_videos(
-    todo: pd.DataFrame,
-    split_dir: Path,
-    cache_config: Dict[str, Any],
-    inference_config,
+def run_splits(
     config: Dict[str, Any],
-):
-    """Encode every video in todo and save one cache file per video."""
-    # Before the main pipeline, so it can be loaded without T5.
-    prompt_embeds, skip_components = prepare_prompt_embeds(
-        config,
-        inference_config,
-        config["batch_size"],
-        needs_text=cache_config["store_activations"],
-    )
-    pipe, device, _ = load_config_pipeline(
-        inference_config, skip_components=skip_components
-    )
-
-    if cache_config["store_activations"]:
-        # Logged once here; the per-pass hook logs are at debug level.
-        blocks = pipe.transformer.transformer_blocks
-        LOGGER.info(
-            "Tapping %d of %d Transformer blocks: %s | timesteps %s | "
-            "seeds %s | %s pooling",
-            len(cache_config["layers"]),
-            len(blocks),
-            ", ".join(
-                f"transformer_blocks.{layer} ({type(blocks[layer]).__name__})"
-                for layer in cache_config["layers"]
-            ),
-            cache_config["timesteps"],
-            cache_config["seeds"],
-            cache_config["pooling"],
-        )
-
-        with torch.inference_mode():
-            prompt_embeds = resolve_prompt_embeds(
-                pipe, cache_config["prompt"], prompt_embeds, config["batch_size"]
-            )
-
-    loader = make_video_loader(todo, cache_config, config)
-
-    for video, indices in tqdm(loader, desc=f"Caching {cache_config['split']}"):
-        with torch.inference_mode():
-            latents = encode_video(pipe, video)
-
-            activations = {}
-
-            if cache_config["store_activations"]:
-                activations = batch_activations(
-                    pipe, latents, prompt_embeds, cache_config, device
-                )
-
-        latents = latents.half().cpu()
-
-        for i, index in enumerate(indices.tolist()):
-            row = todo.iloc[index]
-
-            # clone() so each file stores only its own slice of the batch.
-            save_cache_file(
-                split_dir / row["cache_file"],
-                row,
-                {
-                    "latents": latents[i].clone(),
-                    "activations": {
-                        key: value[i].clone() for key, value in activations.items()
-                    },
-                },
-            )
-
-
-def run_split(
-    config: Dict[str, Any],
-    split_dir: Path,
+    output_dir: Path,
     cache_config: Dict[str, Any],
+    splits: Dict[str, pd.DataFrame],
     encode_fn: Callable[[pd.DataFrame], None],
 ):
     """
-    Write cache_config.json, cache every not-yet-cached video of the split
-    with encode_fn(todo), then write the index.
+    Cache several splits jointly: each split gets its own directory
+    <output_dir>/<split> with its own cache_config.json (cache_config plus
+    split), videos/, and metadata.csv, but the not-yet-cached videos of all
+    splits go through encode_fn(todo) in one pass. todo has a cache_path
+    column with each video's absolute cache file. Each split's index is
+    written last.
     """
-    split = split_of(config)
-    prepare_cache_dir(split_dir, cache_config, config["overwrite"])
+    dataset = cache_config["dataset"]
+    columns = METADATA_COLUMNS + EXTRA_COLUMNS[dataset]
+    todos = []
 
-    # Leftovers of saves interrupted in an earlier run; their videos have no
-    # .pt yet, so they are encoded again below.
-    for tmp_path in (split_dir / VIDEOS_DIR).glob(f"*{TMP_SUFFIX}"):
-        tmp_path.unlink()
+    for split, df in splits.items():
+        split_dir = cache_dir_for(output_dir, split)
+        prepare_cache_dir(
+            split_dir, {**cache_config, "split": split}, config["overwrite"]
+        )
 
-    df = load_raw_metadata(config["data_root"], split)
-    is_cached = df["cache_file"].map(lambda path: (split_dir / path).is_file())
-    todo = df if config["overwrite"] else df[~is_cached].reset_index(drop=True)
+        # Leftovers of saves interrupted in an earlier run; their videos have
+        # no .pt yet, so they are encoded again below.
+        for tmp_path in (split_dir / VIDEOS_DIR).glob(f"*{TMP_SUFFIX}"):
+            tmp_path.unlink()
 
-    num_cached = int(is_cached.sum())
+        df["cache_path"] = [str(split_dir / path) for path in df["cache_file"]]
+        is_cached = df["cache_path"].map(lambda path: Path(path).is_file())
+        todo = df if config["overwrite"] else df[~is_cached]
+        num_cached = int(is_cached.sum())
 
-    LOGGER.info(
-        "%s: %d videos | %d already cached, skipped | %d left to encode | "
-        "cache at %s",
-        split,
-        len(df),
-        len(df) - len(todo),
-        len(todo),
-        split_dir,
-    )
+        LOGGER.info(
+            "%s %s: %d videos | %d already cached, skipped | %d left to encode "
+            "| cache at %s",
+            dataset,
+            split,
+            len(df),
+            len(df) - len(todo),
+            len(todo),
+            split_dir,
+        )
 
-    if config["overwrite"] and num_cached:
-        LOGGER.info("overwrite=True: re-encoding %d cached videos.", num_cached)
+        if config["overwrite"] and num_cached:
+            LOGGER.info(
+                "overwrite=True: re-encoding %d cached %s videos.", num_cached, split
+            )
+
+        todos.append(todo)
+
+    todo = pd.concat(todos, ignore_index=True)
 
     if len(todo):
         encode_fn(todo)
 
     # Written last: data.py treats a split without it as incomplete.
-    metadata_path = split_dir / METADATA_FILE
-    tmp_path = metadata_path.with_name(metadata_path.name + TMP_SUFFIX)
-    df[METADATA_COLUMNS].to_csv(tmp_path, index=False)
-    tmp_path.replace(metadata_path)
-    LOGGER.info("Saved metadata to: %s", split_dir / METADATA_FILE)
-
-
-def cache_split(config: Dict[str, Any]):
-    """fw_noised: cache latents (and forward-noised activations) of one split."""
-    inference_config = load_inference_config(config["inference_config"])
-    cache_config = build_cache_config(config, inference_config)
-    split_dir = cache_dir_for(config["cache_root"], cache_config["split"])
-
-    run_split(
-        config,
-        split_dir,
-        cache_config,
-        lambda todo: encode_videos(
-            todo, split_dir, cache_config, inference_config, config
-        ),
-    )
+    for split, df in splits.items():
+        metadata_path = cache_dir_for(output_dir, split) / METADATA_FILE
+        tmp_path = metadata_path.with_name(metadata_path.name + TMP_SUFFIX)
+        df[columns].to_csv(tmp_path, index=False)
+        tmp_path.replace(metadata_path)
+        LOGGER.info("Saved metadata to: %s", metadata_path)
 
 
 # ---------------------------------------------------------------------------
-# Mode: inv_noised
+# Activation settings and pooling (both modes)
 # ---------------------------------------------------------------------------
 
 
@@ -736,35 +778,12 @@ def resolve_layers(layers: Union[str, int, Sequence[int]], num_blocks: int) -> L
     return layers
 
 
-def build_inverse_cache_config(
+def build_activation_cache_config(
     config: Dict[str, Any],
     inference_config,
     num_blocks: int,
-    num_train_timesteps: int,
 ) -> Dict[str, Any]:
-    """
-    Settings that define an inverse-noising cache; written to
-    cache_config.json. step_timesteps[i] is the timestep label of the
-    network call tapped for noise_level_steps[i].
-    """
-    method = config.get("method", "ife")
-
-    if method not in INVERSION_METHODS:
-        raise ValueError(
-            f"method must be one of {INVERSION_METHODS}, got {method!r}."
-        )
-
-    grid = timestep_grid(config["inversion_steps"], num_train_timesteps)
-    num_steps = len(grid) - 1
-
-    steps = sorted({int(step) for step in config["noise_level_steps"]})
-
-    if not steps or steps[0] < 0 or steps[-1] >= num_steps:
-        raise ValueError(
-            f"noise_level_steps must lie in [0, {num_steps}) for "
-            f"{num_steps} inversion steps, got {config['noise_level_steps']}."
-        )
-
+    """Settings shared by both modes' cache_config.json."""
     poolings = config["activation_pooling"]
 
     if isinstance(poolings, str):
@@ -772,12 +791,12 @@ def build_inverse_cache_config(
 
     # Deduplicated, in the given order.
     poolings = list(dict.fromkeys(poolings))
-    unknown = [pooling for pooling in poolings if pooling not in INVERSE_POOLINGS]
+    unknown = [pooling for pooling in poolings if pooling not in ACTIVATION_POOLINGS]
 
     if not poolings or unknown:
         raise ValueError(
             f"activation_pooling must be a non-empty subset of "
-            f"{INVERSE_POOLINGS}, got {config['activation_pooling']!r}."
+            f"{ACTIVATION_POOLINGS}, got {config['activation_pooling']!r}."
         )
 
     stride = int(config.get("spatial_pooling_stride", 4))
@@ -785,20 +804,17 @@ def build_inverse_cache_config(
     if stride < 1:
         raise ValueError(f"spatial_pooling_stride must be >= 1, got {stride}.")
 
+    dataset = dataset_of(config)
+
+    # split is added per split directory by run_splits.
     return {
-        "split": split_of(config),
+        "dataset": dataset,
+        "frame_sampling": FRAME_SAMPLING[dataset],
         "num_frames": inference_config.num_frames,
         "height": inference_config.height,
         "width": inference_config.width,
-        "model_path": inference_config.model_path,
+        **model_identity(inference_config, model_of(config)),
         "dtype": "float16",
-        "noising": "inverse",
-        "method": method,
-        "inversion_steps": num_steps,
-        "ife_initial_estimate": bool(config.get("ife_initial_estimate", True)),
-        "grid": grid,
-        "noise_level_steps": steps,
-        "step_timesteps": [grid[step + 1] for step in steps],
         "layers": resolve_layers(config["layers"], num_blocks),
         "prompt": config.get("prompt") or "",
         "activation_pooling": poolings,
@@ -806,7 +822,7 @@ def build_inverse_cache_config(
     }
 
 
-def pool_inverse(
+def pool_activation(
     activation: torch.Tensor,
     token_grid: Tuple[int, int, int],
     poolings: Sequence[str],
@@ -852,18 +868,187 @@ def pool_inverse(
     return pooled
 
 
+def make_reduce_fn(transformer, latents: torch.Tensor, cache_config: Dict[str, Any]):
+    """The ActivationRecorder reduce_fn pooling with the configured poolings."""
+    return partial(
+        pool_activation,
+        token_grid=token_grid_for(transformer, latents),
+        poolings=cache_config["activation_pooling"],
+        stride=cache_config["spatial_pooling_stride"],
+    )
+
+
+def collect_pooled(
+    recorder: ActivationRecorder,
+    layers: Sequence[int],
+    key_fn: Callable[[int, int, str], str],
+    level: int,
+    activations: Dict[str, torch.Tensor],
+):
+    """Add one pass's pooled activations to activations, keyed key_fn(level, layer, pooling)."""
+    missing = [layer for layer in layers if layer not in recorder.activations]
+
+    if missing:
+        raise RuntimeError(f"No activations recorded for layers {missing}.")
+
+    for layer in layers:
+        for pooling, value in recorder.activations[layer].items():
+            activations[key_fn(level, layer, pooling)] = value
+
+
+# ---------------------------------------------------------------------------
+# Mode: fw_noised
+# ---------------------------------------------------------------------------
+
+
+def build_forward_cache_config(
+    config: Dict[str, Any],
+    inference_config,
+    num_blocks: int,
+    num_train_timesteps: int,
+) -> Dict[str, Any]:
+    """Settings that define a forward-noising cache; written to cache_config.json."""
+    timesteps = sorted({int(timestep) for timestep in config["noise_timesteps"]})
+
+    if not timesteps or timesteps[0] < 0 or timesteps[-1] >= num_train_timesteps:
+        raise ValueError(
+            f"noise_timesteps must lie in [0, {num_train_timesteps}), got "
+            f"{config['noise_timesteps']}."
+        )
+
+    return {
+        **build_activation_cache_config(config, inference_config, num_blocks),
+        "noising": "forward",
+        "gaussian_seed": int(config.get("gaussian_seed", 0)),
+        "noise_timesteps": timesteps,
+    }
+
+
+def forward_batch_activations(
+    pipe,
+    latents: torch.Tensor,
+    prompt_embeds: torch.Tensor,
+    cache_config: Dict[str, Any],
+    device: Optional[str] = None,
+) -> Dict[str, torch.Tensor]:
+    """
+    Noise one batch of clean latents to every configured timestep t,
+    z_t = sqrt(abar_t) z_0 + sqrt(1 - abar_t) eps, pass each z_t (label t)
+    through the Transformer once, and return the pooled activations of every
+    (timestep, layer, pooling), keyed by forward_activation_key with a
+    leading batch dim.
+
+    eps is one draw per video from a generator seeded with gaussian_seed and
+    reset per video, so a video's noise doesn't depend on batching; it is
+    shared by every timestep (as recon.py's gaussian method).
+    """
+    transformer = pipe.transformer
+    batch_size, latent_frames = latents.shape[:2]
+    layers = cache_config["layers"]
+    device = device or pipe._execution_device.type
+
+    ode = CogVideoXODE(
+        pipe,
+        prompt_embeds[:batch_size],
+        cache_config["height"],
+        cache_config["width"],
+        latent_frames,
+    )
+    reduce_fn = make_reduce_fn(transformer, latents, cache_config)
+
+    z0 = latents.float()
+    noise = torch.cat(
+        [
+            randn_tensor(
+                z0[i : i + 1].shape,
+                generator=make_generator(device, cache_config["gaussian_seed"]),
+                device=z0.device,
+                dtype=torch.float32,
+            )
+            for i in range(batch_size)
+        ]
+    )
+
+    activations = {}
+
+    for timestep in cache_config["noise_timesteps"]:
+        noisy_latents = ode.join(z0, noise, timestep)
+
+        # Only the activations are needed, so the blocks after the deepest
+        # tapped one are skipped (stop_early).
+        with ActivationRecorder(
+            transformer,
+            layers,
+            save_dtype=torch.float16,
+            reduce_fn=reduce_fn,
+        ) as recorder:
+            ode.output(noisy_latents, timestep)
+
+        collect_pooled(recorder, layers, forward_activation_key, timestep, activations)
+
+    return activations
+
+
+# ---------------------------------------------------------------------------
+# Mode: inv_noised
+# ---------------------------------------------------------------------------
+
+
+def build_inverse_cache_config(
+    config: Dict[str, Any],
+    inference_config,
+    num_blocks: int,
+    num_train_timesteps: int,
+) -> Dict[str, Any]:
+    """
+    Settings that define an inverse-noising cache; written to
+    cache_config.json. step_timesteps[i] is the timestep label of the
+    network call tapped for noise_level_steps[i].
+    """
+    method = config.get("method", "ife")
+
+    if method not in INVERSION_METHODS:
+        raise ValueError(
+            f"method must be one of {INVERSION_METHODS}, got {method!r}."
+        )
+
+    grid = timestep_grid(config["inversion_steps"], num_train_timesteps)
+    num_steps = len(grid) - 1
+
+    steps = sorted({int(step) for step in config["noise_level_steps"]})
+
+    if not steps or steps[0] < 0 or steps[-1] >= num_steps:
+        raise ValueError(
+            f"noise_level_steps must lie in [0, {num_steps}) for "
+            f"{num_steps} inversion steps, got {config['noise_level_steps']}."
+        )
+
+    return {
+        **build_activation_cache_config(config, inference_config, num_blocks),
+        "noising": "inverse",
+        "method": method,
+        "inversion_steps": num_steps,
+        "ife_initial_estimate": bool(config.get("ife_initial_estimate", True)),
+        "grid": grid,
+        "noise_level_steps": steps,
+        "step_timesteps": [grid[step + 1] for step in steps],
+    }
+
+
 def inverse_batch_activations(
     pipe,
     latents: torch.Tensor,
     prompt_embeds: torch.Tensor,
     cache_config: Dict[str, Any],
+    device: Optional[str] = None,
 ) -> Dict[str, torch.Tensor]:
     """
     Invert one batch of clean latents with IFE and return the pooled
     activations of every configured (step, layer, pooling), keyed by
     inverse_activation_key with a leading batch dim. Step k's activations
     come from IFE's k-th network call (on z_hat_k with label grid[k + 1]);
-    the inversion stops after the last configured step.
+    the inversion stops after the last configured step. device is unused
+    (the inversion is deterministic).
     """
     transformer = pipe.transformer
     batch_size, latent_frames = latents.shape[:2]
@@ -877,12 +1062,7 @@ def inverse_batch_activations(
         cache_config["width"],
         latent_frames,
     )
-    reduce_fn = partial(
-        pool_inverse,
-        token_grid=token_grid_for(transformer, latents),
-        poolings=cache_config["activation_pooling"],
-        stride=cache_config["spatial_pooling_stride"],
-    )
+    reduce_fn = make_reduce_fn(transformer, latents, cache_config)
 
     states = ife_states(
         ode, latents.float(), cache_config["grid"], cache_config["ife_initial_estimate"]
@@ -915,45 +1095,65 @@ def inverse_batch_activations(
                 f"{ode.nfe - nfe_before}."
             )
 
-        missing = [layer for layer in layers if layer not in recorder.activations]
-
-        if missing:
-            raise RuntimeError(f"No activations recorded for layers {missing}.")
-
-        for layer in layers:
-            for pooling, value in recorder.activations[layer].items():
-                activations[inverse_activation_key(step, layer, pooling)] = value
+        collect_pooled(recorder, layers, inverse_activation_key, step, activations)
 
     return activations
 
 
-def encode_videos_inverse(
-    todo: pd.DataFrame,
-    split_dir: Path,
-    cache_config: Dict[str, Any],
-    pipe,
-    config: Dict[str, Any],
-    prompt_embeds: Optional[torch.Tensor] = None,
-):
-    """
-    Invert every video in todo and save its activations, one file per video.
-    prompt_embeds come from prepare_prompt_embeds; None encodes the prompt
-    with the pipeline's T5 encoder.
-    """
+# ---------------------------------------------------------------------------
+# Caching loop (both modes)
+# ---------------------------------------------------------------------------
+
+
+BatchFn = Callable[..., Dict[str, torch.Tensor]]
+
+
+def log_activation_settings(cache_config: Dict[str, Any], pipe):
     blocks = pipe.transformer.transformer_blocks
+
+    if cache_config["noising"] == "inverse":
+        noising = (
+            f"{cache_config['method']} inversion, "
+            f"{cache_config['inversion_steps']} steps | steps "
+            f"{cache_config['noise_level_steps']} at timestep labels "
+            f"{cache_config['step_timesteps']}"
+        )
+    else:
+        noising = (
+            f"forward Gaussian noise (gaussian_seed "
+            f"{cache_config['gaussian_seed']}) | timesteps "
+            f"{cache_config['noise_timesteps']}"
+        )
+
     LOGGER.info(
-        "%s inversion, %d steps | tapping %d of %d Transformer blocks (%s) | "
-        "steps %s at timestep labels %s | pooling %s (stride %d)",
-        cache_config["method"],
-        cache_config["inversion_steps"],
+        "%s | %s | tapping %d of %d Transformer blocks (%s) | pooling %s "
+        "(stride %d)",
+        cache_config["model"],
+        noising,
         len(cache_config["layers"]),
         len(blocks),
         type(blocks[0]).__name__,
-        cache_config["noise_level_steps"],
-        cache_config["step_timesteps"],
         cache_config["activation_pooling"],
         cache_config["spatial_pooling_stride"],
     )
+
+
+def encode_activation_videos(
+    todo: pd.DataFrame,
+    cache_config: Dict[str, Any],
+    pipe,
+    device: str,
+    config: Dict[str, Any],
+    prompt_embeds: Optional[torch.Tensor],
+    batch_fn: BatchFn,
+):
+    """
+    Encode every video in todo (of any split), compute its pooled
+    activations with batch_fn, and save them to its cache_path, one file per
+    video. prompt_embeds come from prepare_prompt_embeds; None encodes the
+    prompt with the pipeline's T5.
+    """
+    log_activation_settings(cache_config, pipe)
 
     with torch.inference_mode():
         prompt_embeds = resolve_prompt_embeds(
@@ -961,22 +1161,21 @@ def encode_videos_inverse(
         )
 
     loader = make_video_loader(todo, cache_config, config)
+    splits = "+".join(todo["cache_path"].map(lambda path: Path(path).parents[1].name).unique())
 
     for video, indices in tqdm(
-        loader, desc=f"Caching inverse activations {cache_config['split']}"
+        loader, desc=f"Caching {cache_config['dataset']} {config['mode']} {splits}"
     ):
         with torch.inference_mode():
             latents = encode_video(pipe, video)
-            activations = inverse_batch_activations(
-                pipe, latents, prompt_embeds, cache_config
-            )
+            activations = batch_fn(pipe, latents, prompt_embeds, cache_config, device)
 
         for i, index in enumerate(indices.tolist()):
             row = todo.iloc[index]
 
             # clone() so each file stores only its own slice of the batch.
             save_cache_file(
-                split_dir / row["cache_file"],
+                Path(row["cache_path"]),
                 row,
                 {
                     "activations": {
@@ -986,9 +1185,20 @@ def encode_videos_inverse(
             )
 
 
-def cache_inverse_split(config: Dict[str, Any]):
-    """inv_noised: cache IFE-inversion activations of one split."""
+def cache_activation_split(
+    config: Dict[str, Any],
+    build_config_fn: Callable[..., Dict[str, Any]],
+    batch_fn: BatchFn,
+):
+    """
+    Cache the pooled activations of the dataset's splits in one mode (IntPhys2:
+    one split; Physion++: readout_data and test_data, jointly).
+    """
     inference_config = load_inference_config(config["inference_config"])
+
+    # Read (and checked) before the model is loaded, so data errors show up
+    # early.
+    splits = load_dataset_splits(config)
 
     # With an empty prompt, the cached null-text embedding (encoded once if
     # missing) replaces T5, which the main pipeline then never loads.
@@ -997,24 +1207,32 @@ def cache_inverse_split(config: Dict[str, Any]):
     )
 
     # Loaded up front: layers: all needs the number of Transformer blocks.
-    pipe, _, _ = load_config_pipeline(
-        inference_config, skip_components=skip_components
+    pipe, device, _ = load_config_pipeline(
+        inference_config,
+        skip_components=skip_components,
+        model=model_of(config),
     )
 
-    cache_config = build_inverse_cache_config(
+    cache_config = build_config_fn(
         config,
         inference_config,
         num_blocks=len(pipe.transformer.transformer_blocks),
         num_train_timesteps=pipe.scheduler.config.num_train_timesteps,
     )
-    split_dir = cache_dir_for(config["output_root"], cache_config["split"])
 
-    run_split(
+    run_splits(
         config,
-        split_dir,
+        output_dir_for(config),
         cache_config,
-        lambda todo: encode_videos_inverse(
-            todo, split_dir, cache_config, pipe, config, prompt_embeds
+        splits,
+        lambda todo: encode_activation_videos(
+            todo,
+            cache_config,
+            pipe,
+            device,
+            config,
+            prompt_embeds,
+            batch_fn,
         ),
     )
 
@@ -1023,9 +1241,37 @@ def cache_inverse_split(config: Dict[str, Any]):
 
 
 MODES = {
-    "fw_noised": cache_split,
-    "inv_noised": cache_inverse_split,
+    "fw_noised": partial(
+        cache_activation_split,
+        build_config_fn=build_forward_cache_config,
+        batch_fn=forward_batch_activations,
+    ),
+    "inv_noised": partial(
+        cache_activation_split,
+        build_config_fn=build_inverse_cache_config,
+        batch_fn=inverse_batch_activations,
+    ),
 }
+
+
+def merge_config(config_all: Dict[str, Any], mode: str) -> Dict[str, Any]:
+    """
+    The settings of one mode: the shared keys of the cache_data section
+    (data_root, output_root, batch_size, ...) overridden by the mode's own
+    section, plus model, dataset (both shared), and mode (names the output
+    folder).
+    """
+    shared = {
+        key: value
+        for key, value in config_all.items()
+        if key not in MODES and key != "mode"
+    }
+    config = {**shared, **(config_all.get(mode) or {})}
+    config["model"] = resolve_model(config.get("model") or DEFAULT_MODEL)
+    config["dataset"] = dataset_of(config)
+    config["mode"] = mode
+
+    return config
 
 
 def main():
@@ -1036,7 +1282,16 @@ def main():
     if mode not in MODES:
         raise ValueError(f"mode must be one of {list(MODES)}, got {mode!r}.")
 
-    MODES[mode](config_all[mode])
+    config = merge_config(config_all, mode)
+    LOGGER.info(
+        "Caching %s %s with %s into %s.",
+        config["dataset"],
+        mode,
+        config["model"],
+        output_dir_for(config),
+    )
+
+    MODES[mode](config)
 
     LOGGER.info("Finished successfully.")
 
