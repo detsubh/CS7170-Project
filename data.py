@@ -206,6 +206,46 @@ def split_by_scene(
     return train_df, test_df
 
 
+def kfold_by_scene(
+    df: pd.DataFrame,
+    num_folds: int = 4,
+    seed: int = 0,
+) -> np.ndarray:
+    """
+    Fold index (0 .. num_folds - 1) of every row of df, positionally, for
+    k-fold cross-validation grouped by scene: all videos of a scene share a
+    fold. Per condition, its scenes are shuffled with seed and dealt to the
+    folds in turn, continuing from the fold the previous condition stopped
+    at, so every condition is spread over the folds and folds stay balanced.
+    A scene listed under several conditions keeps the fold it got first.
+    """
+    if num_folds < 2:
+        raise ValueError(f"num_folds must be at least 2, got {num_folds}.")
+
+    rng = np.random.default_rng(seed)
+    scene_fold: Dict[str, int] = {}
+    next_fold = 0
+
+    for _, group in df.groupby("condition", sort=True):
+        scenes = [s for s in sorted(group["scene"].unique()) if s not in scene_fold]
+        rng.shuffle(scenes)
+
+        for scene in scenes:
+            scene_fold[scene] = next_fold
+            next_fold = (next_fold + 1) % num_folds
+
+    folds = df["scene"].map(scene_fold).to_numpy(dtype=int)
+    empty = [fold for fold in range(num_folds) if not (folds == fold).any()]
+
+    if empty:
+        raise ValueError(
+            f"Only {len(scene_fold)} scenes for {num_folds} folds: folds "
+            f"{empty} are empty."
+        )
+
+    return folds
+
+
 def resolve_selection(
     name: str,
     selection: Selection,

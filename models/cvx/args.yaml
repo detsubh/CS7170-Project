@@ -87,25 +87,34 @@ preprocess_physion:
   test_data_root: D:\Studies\northeastern\Semester Materials\Fall 26\Multimodal Video\project\items\data\test_data_physion
   output_readout_data_root: D:\Studies\northeastern\Semester Materials\Fall 26\Multimodal Video\project\items\data\processed_physion_pp\readout_data
   output_test_data_root: D:\Studies\northeastern\Semester Materials\Fall 26\Multimodal Video\project\items\data\processed_physion_pp\test_data
-  categories: ['mass_dominoes_pp', 'friction_collision_pp', 'deform_clothhit_pp']
+  categories: ['mass_dominoes_pp', 'deform_clothhit_pp']
   overwrite: False
 
 probe:
   data:
-    dataset: 'phys2' # can take values 'physion_pp' or 'phys2'
-    mode: 'inv_noised' # can take values 'inv_noised' or 'fw_noised'
-    model: 'CogVideoX-2b' # can take values 'CogVideoX-2b' or 'Video-repa-2b'
-    train_root: /courses/CS7170.202710/students/de.t/code/cached_data/phys2/ # subfolder should be model_mode
-    test_root: /courses/CS7170.202710/students/de.t/code/cached_data/phys2/ # None for phys2
+    dataset: 'physion_pp' # can take values 'physion_pp' or 'phys2'
+    mode: ['inv_noised', 'fw_noised']
+    model: ['CogVideoX-2b', 'Video-repa-2b'] #should be only from the list ['CogVideoX-2b', 'Video-repa-2b']
+    #train_root: /courses/CS7170.202710/students/de.t/code/cached_data/phys2/ # subfolder should be model_mode
+    #test_root: /courses/CS7170.202710/students/de.t/code/cached_data/phys2/ # None for phys2
+    train_root: /courses/CS7170.202710/students/de.t/code/cached_data/physion_pp/
+    test_root: /courses/CS7170.202710/students/de.t/code/cached_data/physion_pp/
+
     result_output_root: /courses/CS7170.202710/students/de.t/items/probe_results
-    train_fraction: 0.75 # to be used only with phys2 dataset
-    train_test_split_seed: 42 # to be used only with phys2 dataset
+    cv_folds: 4 # number of cross-validation folds to be used only with phys2 dataset
+    cv_seed: 42 # seed for the phys2 cross-validation folds and early-stopping validation split (unused for physion_pp)
   train:
     epochs: 200
     batch_size: 256
     num_workers: 2
     overwrite: False
     optimizer: Adam
-    learning_rate: 0.001
+    learning_rate: 0.0001
     standardize: True
+    # ---- early stopping (patience: null trains every probe for all epochs, no validation set)
+    # phys2 holds out val_fraction (default 0.2) of each fold's training scenes as the validation split.
+    tolerance: 0.01 # minimum absolute change of metric that counts as an improvement
+    patience: 10 # epochs without improvement before training stops
+    metric: 'auroc' # loss|accuracy|precision|recall|f1|auroc (lower is better only for loss); scored on the validation split for phys2, on the test set for physion_pp (trained on all of readout_data)
+    select_best: True # True: report the best epoch's probe; False: the probe of the epoch training stopped at
   metrics: ['accuracy', 'precision', 'recall', 'f1', 'auroc']
