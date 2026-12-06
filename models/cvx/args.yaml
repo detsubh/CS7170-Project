@@ -99,13 +99,13 @@ probe:
     #test_root: /courses/CS7170.202710/students/de.t/code/cached_data/phys2/ # None for phys2
     train_root: /courses/CS7170.202710/students/de.t/code/cached_data/physion_pp/
     test_root: /courses/CS7170.202710/students/de.t/code/cached_data/physion_pp/
-
+    intphy2_metadata_path: /courses/CS7170.202710/students/de.t/code/cached_data/phys2/metadata.csv # phys2 only: one metadata.csv (raw IntPhys2 or cache format) for all models and modes, instead of each <model>_<mode>/Main/metadata.csv; null to use those
     result_output_root: /courses/CS7170.202710/students/de.t/items/probe_results
     cv_folds: 4 # number of cross-validation folds to be used only with phys2 dataset
     cv_seed: 42 # seed for the phys2 cross-validation folds and early-stopping validation split (unused for physion_pp)
   train:
     epochs: 200
-    batch_size: 256
+    batch_size: 16
     num_workers: 2
     overwrite: False
     optimizer: Adam
@@ -113,8 +113,8 @@ probe:
     standardize: True
     # ---- early stopping (patience: null trains every probe for all epochs, no validation set)
     # phys2 holds out val_fraction (default 0.2) of each fold's training scenes as the validation split.
-    tolerance: 0.01 # minimum absolute change of metric that counts as an improvement
-    patience: 10 # epochs without improvement before training stops
+    tolerance: 0.001 # minimum absolute change of metric that counts as an improvement
+    patience: 20 # epochs without improvement before training stops
     metric: 'auroc' # loss|accuracy|precision|recall|f1|auroc (lower is better only for loss); scored on the validation split for phys2, on the test set for physion_pp (trained on all of readout_data)
     select_best: True # True: report the best epoch's probe; False: the probe of the epoch training stopped at
-  metrics: ['accuracy', 'precision', 'recall', 'f1', 'auroc']
+  metrics: ['accuracy', 'f1', 'auroc']

@@ -47,7 +47,12 @@ folder at any depth below it, which must be unique.
                 each condition's scenes are spread over the folds, and the
                 fold assignment is shuffled with cv_seed. Every probe is
                 trained cv_folds times, each time testing on one fold and
-                training on the others. test_root is unused.
+                training on the others. test_root is unused. With
+                intphy2_metadata_path set, its videos come from that one
+                shared metadata.csv (raw IntPhys2 or cache format) for every
+                (model, mode), not from each cache's Main/metadata.csv; the
+                cache folder then only needs Main/cache_config.json and a
+                cache file for every listed video.
     physion_pp  train on <model>_<mode>/readout_data under train_root, test
                 on <model>_<mode>/test_data under test_root (Physion++'s own
                 split, a single fold); cv_folds, cv_seed, and val_fraction
@@ -81,14 +86,37 @@ overwrite False, probes already in the file are skipped, so an interrupted
 run resumes (it must use the same cv_folds, cv_seed, and early stopping
 settings).
 
+Relative surprise (phys2 only): every IntPhys2 SceneIndex has two pairs of
+videos, type <k>_Possible and <k>_Impossible (k = 1, 2), and a SceneIndex
+lies in one CV fold. Each probe (its best epoch with select_best) scores
+the videos of its held-out fold; a video's surprise is the log-odds that it
+is impossible, z = logit_impossible - logit_possible, and sigmoid(z) =
+P(impossible). Per pair, the relative surprise is z(impossible video) -
+z(possible video) (rel_surprise_logit) and sigmoid(z_impossible) -
+sigmoid(z_possible) (rel_surprise_sigmoid, in [-1, 1]); positive means the
+probe finds the impossible video more surprising. Each SceneIndex's value is
+the mean over its pairs. They are written next to the metrics file:
+    relative_surprise_<model>_<mode>.csv         one row per probe: the
+        mean over each fold's scenes, then the mean over the folds (with
+        *_std, population std over the folds), overall and per condition
+        (rel_surprise_<logit|sigmoid>_<condition>); num_scenes is the number
+        of SceneIndex scored.
+    relative_surprise_scenes_<model>_<mode>.csv  one row per probe and
+        SceneIndex: its fold (1-based), scene, condition, num_pairs, and
+        relative surprise.
+A probe's surprise rows are written just before its metrics row, which
+marks it done; on resume, surprise rows of probes not in the metrics file
+are dropped.
+
 Settings are in the probe section of args.yaml.
 
     python probe.py
 """
 
+import json
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import pandas as pd
@@ -105,11 +133,13 @@ from utils import DEFAULT_MODEL, LOGGER, get_device, resolve_model
 sys.path.append(str(Path(__file__).resolve().parents[2]))
 
 from data import (  # noqa: E402
+    CONFIG_FILE,
     METADATA_FILE,
     NOISINGS,
     kfold_by_scene,
     load_cache_metadata,
     split_by_scene,
+    video_cache_file,
 )
 
 
@@ -132,6 +162,12 @@ DATASETS = (PHYS2, PHYSION_PP)
 
 # Split directories of each dataset's cache (see cache_data.py).
 PHYS2_SPLIT = "Main"
+
+# probe.data key of the shared IntPhys2 metadata.csv used for every
+# (model, mode) instead of each cache's own Main/metadata.csv.
+INTPHYS2_METADATA_KEY = "intphy2_metadata_path"
+# Outcome of an IntPhys2 type (<k>_Possible / <k>_Impossible) -> label.
+INTPHYS2_LABELS = {"possible": 1, "impossible": 0}
 PHYSION_TRAIN_SPLIT = "readout_data"
 PHYSION_TEST_SPLIT = "test_data"
 
@@ -149,6 +185,12 @@ MONITORED_SPLIT = {PHYS2: "val", PHYSION_PP: "test"}
 
 # Results file of one (model, mode) combination: <prefix>_<model>_<mode>.csv.
 RESULTS_PREFIX = "probe_metrics"
+# phys2 relative surprise: per probe, and per probe and SceneIndex.
+SURPRISE_PREFIX = "relative_surprise"
+SURPRISE_SCENES_PREFIX = "relative_surprise_scenes"
+
+# Class index of impossible videos (label 0); possible is 1.
+IMPOSSIBLE = 0
 
 # Columns that identify a probe in the results files.
 PROBE_KEY = ("noise_level", "layer", "pooling")
@@ -448,12 +490,17 @@ def cache_folder_name(config: Dict[str, Any]) -> str:
     return f"{config['model']}_{config['mode']}"
 
 
-def find_cache_root(root: Union[str, Path], config: Dict[str, Any], split: str) -> Path:
+def find_cache_root(
+    root: Union[str, Path],
+    config: Dict[str, Any],
+    split: str,
+    marker: str = METADATA_FILE,
+) -> Path:
     """
-    The <model>_<mode> cache folder under root holding a complete split
-    (<split>/metadata.csv): root itself, root/<model>_<mode>, or else a
-    folder of that name (any case) at any depth below root. It must be
-    unique.
+    The <model>_<mode> cache folder under root holding the split (a
+    <split>/<marker> file; metadata.csv marks a complete split, written
+    last): root itself, root/<model>_<mode>, or else a folder of that name
+    (any case) at any depth below root. It must be unique.
     """
     root = Path(root)
     name = cache_folder_name(config)
@@ -471,7 +518,7 @@ def find_cache_root(root: Union[str, Path], config: Dict[str, Any], split: str) 
     else:
         candidates = sorted(path for path in root.rglob("*") if path.is_dir() and is_named(path))
 
-    complete = [path for path in candidates if (path / split / METADATA_FILE).is_file()]
+    complete = [path for path in candidates if (path / split / marker).is_file()]
 
     if len(complete) > 1:
         raise ValueError(
@@ -484,8 +531,7 @@ def find_cache_root(root: Union[str, Path], config: Dict[str, Any], split: str) 
         if candidates:
             raise FileNotFoundError(
                 f"Found {', '.join(str(path) for path in candidates)} under "
-                f"{root}, but no complete split {split} in it (no "
-                f"{split}/{METADATA_FILE}; cache_data.py writes it last)."
+                f"{root}, but no split {split} in it (no {split}/{marker})."
             )
 
         subfolders = sorted(path.name for path in root.iterdir() if path.is_dir())
@@ -497,13 +543,89 @@ def find_cache_root(root: Union[str, Path], config: Dict[str, Any], split: str) 
     return complete[0]
 
 
-def results_path_for(config: Dict[str, Any]) -> Path:
-    """<result_output_root>/<dataset>/probe_metrics_<model>_<mode>.csv."""
+def results_path_for(config: Dict[str, Any], prefix: str = RESULTS_PREFIX) -> Path:
+    """<result_output_root>/<dataset>/<prefix>_<model>_<mode>.csv."""
     return (
         Path(config["result_output_root"])
         / config["dataset"]
-        / f"{RESULTS_PREFIX}_{cache_folder_name(config)}.csv"
+        / f"{prefix}_{cache_folder_name(config)}.csv"
     )
+
+
+def intphys2_label(video_type: str) -> int:
+    """1 for a <k>_Possible type, 0 for <k>_Impossible (as cache_data.py)."""
+    outcome = str(video_type).split("_", 1)[-1].strip().lower()
+
+    if outcome not in INTPHYS2_LABELS:
+        raise ValueError(f"Unknown IntPhys2 video type: {video_type!r}")
+
+    return INTPHYS2_LABELS[outcome]
+
+
+def load_intphys2_metadata(
+    metadata_path: Union[str, Path], cache_root: Path
+) -> Tuple[pd.DataFrame, Dict[str, Any]]:
+    """
+    IntPhys2 videos from one shared metadata.csv (the raw IntPhys2 file or a
+    cache's metadata.csv) instead of the cache's own Main/metadata.csv, with
+    the cache's Main/cache_config.json. Needs name, SceneIndex, condition,
+    and type; label (from type), scene (SceneIndex before its first _), and
+    cache_file (videos/<name>.pt) are derived when absent. Every listed
+    video must have its cache file under <cache_root>/Main.
+    """
+    metadata_path = Path(metadata_path)
+    split_dir = cache_root / PHYS2_SPLIT
+
+    if not metadata_path.is_file():
+        raise FileNotFoundError(
+            f"probe.data.{INTPHYS2_METADATA_KEY} {metadata_path} does not exist."
+        )
+
+    with open(split_dir / CONFIG_FILE, "r", encoding="utf-8") as file:
+        cache_config = json.load(file)
+
+    df = pd.read_csv(metadata_path, dtype=str)
+    absent = [
+        column
+        for column in ("name", "SceneIndex", "condition", "type")
+        if column not in df.columns
+    ]
+
+    if absent:
+        raise ValueError(f"{metadata_path} has no column(s) {absent}.")
+
+    labels = df["type"].map(intphys2_label)
+
+    if "label" in df.columns:
+        df["label"] = df["label"].astype(int)
+        mismatched = df["label"] != labels
+
+        if mismatched.any():
+            raise ValueError(
+                f"{metadata_path}: label disagrees with type for {int(mismatched.sum())} "
+                f"videos, e.g. {df.loc[mismatched, 'name'].iloc[0]}."
+            )
+    else:
+        df["label"] = labels
+
+    if "scene" not in df.columns:
+        # 0_1, 0_2 are regenerations of scene 0.
+        df["scene"] = df["SceneIndex"].str.split("_").str[0]
+
+    if "cache_file" not in df.columns:
+        df["cache_file"] = df["name"].map(video_cache_file)
+
+    df["cache_path"] = [str(split_dir / path) for path in df["cache_file"]]
+    missing = [path for path in df["cache_path"] if not Path(path).is_file()]
+
+    if missing:
+        raise FileNotFoundError(
+            f"{len(missing)} of {len(df)} videos listed in {metadata_path} have no "
+            f"cache file in {split_dir}, e.g. {missing[0]}; cache them with "
+            "cache_data.py (it skips videos already cached)."
+        )
+
+    return df, cache_config
 
 
 def load_splits(
@@ -512,9 +634,11 @@ def load_splits(
     """
     (metadata of every probed video, folds, cache_config). Physion++ is one
     fold: its readout_data cache (train) and
-    test_data cache (test), which must share their settings. IntPhys2's Main
-    cache is split into cv_folds scene-grouped folds with cv_seed. With early
-    stopping, each fold's train set gives up a validation set (with_validation).
+    test_data cache (test), which must share their settings. IntPhys2's
+    videos (the shared intphy2_metadata_path file if set, else the cache's
+    own Main/metadata.csv) are split into cv_folds scene-grouped folds with
+    cv_seed. With early stopping, each fold's train set gives up a
+    validation set (with_validation).
     """
     if config["dataset"] == PHYSION_PP:
         train_df, cache_config = load_cache_metadata(
@@ -539,10 +663,19 @@ def load_splits(
 
         df = pd.concat([train_df, test_df], ignore_index=True)
         splits = [(np.arange(len(train_df)), np.arange(len(train_df), len(df)))]
+    elif config.get(INTPHYS2_METADATA_KEY):  # phys2 from here on
+        # One shared metadata.csv for every (model, mode); each cache only
+        # needs its Main/cache_config.json and videos/.
+        df, cache_config = load_intphys2_metadata(
+            config[INTPHYS2_METADATA_KEY],
+            find_cache_root(config["train_root"], config, PHYS2_SPLIT, marker=CONFIG_FILE),
+        )
     else:
         df, cache_config = load_cache_metadata(
             find_cache_root(config["train_root"], config, PHYS2_SPLIT), PHYS2_SPLIT
         )
+
+    if config["dataset"] == PHYS2:
         df = df.reset_index(drop=True)
         fold_of = kfold_by_scene(df, num_folds=config["cv_folds"], seed=config["cv_seed"])
         splits = [
@@ -662,11 +795,7 @@ def load_level_features(
 # ---------------------------------------------------------------------------
 
 
-def probe_key(row: Union[Dict[str, Any], pd.Series]) -> Tuple[int, int, str]:
-    return int(row["noise_level"]), int(row["layer"]), str(row["pooling"])
-
-
-def append_rows(path: Path, rows: List[Dict[str, Any]]):
+def append_rows(path: Path, rows: Sequence[Mapping[Any, Any]]):
     """Append rows to a CSV, writing its header if new; columns must match."""
     frame = pd.DataFrame(rows)
 
@@ -710,19 +839,40 @@ def run_columns(config: Dict[str, Any], num_folds: int) -> Dict[str, Any]:
     return columns
 
 
+def probe_keys(frame: pd.DataFrame) -> List[Tuple[int, int, str]]:
+    """PROBE_KEY tuple of every row of a results frame."""
+    return list(
+        zip(
+            frame["noise_level"].astype(int),
+            frame["layer"].astype(int),
+            frame["pooling"].astype(str),
+        )
+    )
+
+
 def prepare_results(
-    results_path: Path, config: Dict[str, Any], num_folds: int
+    results_path: Path,
+    config: Dict[str, Any],
+    num_folds: int,
+    extra_paths: Sequence[Path] = (),
 ) -> set:
     """
     Make results_path's folder and return the probes (PROBE_KEY tuples)
-    already in results_path. With overwrite, delete it instead.
+    already in results_path, the metrics file, which marks a probe done.
+    With overwrite, delete it and extra_paths (results written alongside,
+    e.g. relative surprise) instead. extra_paths keep only rows of done
+    probes (a run interrupted between a probe's files leaves none behind),
+    and must hold every done probe: otherwise the results predate them and
+    need overwrite.
     """
     results_path.parent.mkdir(parents=True, exist_ok=True)
+    paths = [results_path, *extra_paths]
 
-    if config["overwrite"] and results_path.is_file():
-        results_path.unlink()
+    if config["overwrite"] or not results_path.is_file():
+        for path in paths:
+            if path.is_file():
+                path.unlink()
 
-    if not results_path.is_file():
         return set()
 
     existing = pd.read_csv(results_path)
@@ -737,7 +887,26 @@ def prepare_results(
                 "start it over."
             )
 
-    return {probe_key(row) for _, row in existing.iterrows()}
+    done = set(probe_keys(existing))
+
+    for path in extra_paths:
+        frame = pd.read_csv(path, dtype={"SceneIndex": str}) if path.is_file() else None
+        keys = probe_keys(frame) if frame is not None else []
+        missing = done - set(keys)
+
+        if missing:
+            raise ValueError(
+                f"{len(missing)} probes in {results_path} have no rows in {path} "
+                "(results from an older probe.py?); set overwrite: True to start "
+                "them over."
+            )
+
+        finished = [key in done for key in keys]
+
+        if frame is not None and not all(finished):
+            frame[finished].to_csv(path, index=False)
+
+    return done
 
 
 def summarize_folds(
@@ -773,6 +942,138 @@ def summarize_folds(
     for column in frame.columns:
         if column not in summary:
             summary[column] = float(mean[column])
+
+    return summary
+
+
+# ---------------------------------------------------------------------------
+# Relative surprise (phys2)
+# ---------------------------------------------------------------------------
+
+
+def surprise_pairs(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    The possible/impossible video pairs of every IntPhys2 SceneIndex: one
+    row per (SceneIndex, pair), with its scene, condition, pair (k of type
+    <k>_Possible / <k>_Impossible), and the positions in df of its
+    impossible (label 0) and possible (label 1) videos.
+    """
+    table = df[["SceneIndex", "scene", "condition", "label"]].assign(
+        pair=df["type"].astype(str).str.split("_").str[0].to_numpy(),
+        position=np.arange(len(df)),
+    )
+    rows = []
+
+    for (scene_index, pair), group in table.groupby(["SceneIndex", "pair"], sort=False):
+        impossible = group["position"][group["label"] == IMPOSSIBLE]
+        possible = group["position"][group["label"] != IMPOSSIBLE]
+
+        if len(impossible) != 1 or len(possible) != 1:
+            raise ValueError(
+                f"SceneIndex {scene_index} pair {pair}: expected one possible and "
+                "one impossible video (type <k>_Possible and <k>_Impossible), got "
+                f"types {sorted(df['type'].iloc[group['position']])}."
+            )
+
+        rows.append(
+            {
+                "SceneIndex": scene_index,
+                "scene": group["scene"].iloc[0],
+                "condition": group["condition"].iloc[0],
+                "pair": pair,
+                "impossible": int(impossible.iloc[0]),
+                "possible": int(possible.iloc[0]),
+            }
+        )
+
+    return pd.DataFrame(rows)
+
+
+def sigmoid(values: np.ndarray) -> np.ndarray:
+    """Logistic function, overflow-free."""
+    return 0.5 * (1.0 + np.tanh(0.5 * values))
+
+
+def relative_surprise(
+    test_logits: torch.Tensor,
+    test_index: np.ndarray,
+    pairs: pd.DataFrame,
+    num_videos: int,
+) -> pd.DataFrame:
+    """
+    Relative surprise of one fold's held-out SceneIndex: test_logits are the
+    probe's logits of the test_index videos (positions in the num_videos
+    probed). A video's surprise is z = logit_impossible - logit_possible.
+    Per pair, rel_surprise_logit = z(impossible) - z(possible) and
+    rel_surprise_sigmoid = sigmoid(z(impossible)) - sigmoid(z(possible));
+    one row per SceneIndex in the fold (SceneIndex, scene, condition,
+    num_pairs, and their means over its pairs).
+    """
+    z = np.full(num_videos, np.nan)
+    z[test_index] = (
+        test_logits[:, IMPOSSIBLE] - test_logits[:, 1 - IMPOSSIBLE]
+    ).double().numpy()
+
+    fold_pairs = pairs[np.isin(pairs["impossible"], test_index)]
+
+    if not np.isin(fold_pairs["possible"], test_index).all():
+        raise ValueError("A possible/impossible pair is split across folds.")
+
+    z_impossible = z[fold_pairs["impossible"].to_numpy()]
+    z_possible = z[fold_pairs["possible"].to_numpy()]
+
+    return (
+        fold_pairs[["SceneIndex", "scene", "condition"]]
+        .assign(
+            rel_surprise_logit=z_impossible - z_possible,
+            rel_surprise_sigmoid=sigmoid(z_impossible) - sigmoid(z_possible),
+        )
+        .groupby(["SceneIndex", "scene", "condition"], sort=False)
+        .agg(
+            num_pairs=("rel_surprise_logit", "size"),
+            rel_surprise_logit=("rel_surprise_logit", "mean"),
+            rel_surprise_sigmoid=("rel_surprise_sigmoid", "mean"),
+        )
+        .reset_index()
+    )
+
+
+def summarize_surprise(
+    fold_scenes: List[pd.DataFrame], condition_names: Sequence[str]
+) -> Dict[str, Any]:
+    """
+    One probe's relative surprise over its folds' relative_surprise frames:
+    num_scenes, then per fold the mean over its SceneIndex, averaged over
+    the folds, with the population std over the folds (*_std, more than one
+    fold), and per condition (averaged over the folds holding it).
+    """
+    kinds = ("logit", "sigmoid")
+    per_fold = []
+
+    for scenes in fold_scenes:
+        row = {kind: scenes[f"rel_surprise_{kind}"].mean() for kind in kinds}
+
+        for condition in condition_names:
+            subset = scenes[scenes["condition"] == condition]
+
+            for kind in kinds:
+                row[f"{kind}_{condition}"] = subset[f"rel_surprise_{kind}"].mean()
+
+        per_fold.append(row)
+
+    frame = pd.DataFrame(per_fold)
+    mean, std = frame.mean(), frame.std(ddof=0)
+    summary: Dict[str, Any] = {"num_scenes": int(sum(len(scenes) for scenes in fold_scenes))}
+
+    for kind in kinds:
+        summary[f"rel_surprise_{kind}"] = float(mean[kind])
+
+        if len(frame) > 1:
+            summary[f"rel_surprise_{kind}_std"] = float(std[kind])
+
+    for condition in condition_names:
+        for kind in kinds:
+            summary[f"rel_surprise_{kind}_{condition}"] = float(mean[f"{kind}_{condition}"])
 
     return summary
 
@@ -935,14 +1236,16 @@ def evaluate_fold(
     test_index: np.ndarray,
     config: Dict[str, Any],
     device: str,
-) -> Dict[str, float]:
+) -> Tuple[Dict[str, float], torch.Tensor]:
     """
     Train a probe on the train_index videos of (videos, dim) features x,
     early-stopped (if early_stopping) on the val_index videos (phys2) or the
-    test_index videos (physion_pp), and return num_train, (num_val,)
-    num_test, epochs_trained, (best_epoch,) train_<metric>, (val_<metric>,)
-    test_<metric>, and test_<metric>_<condition> for every condition in
-    condition_names.
+    test_index videos (physion_pp). Returns (metrics, test logits): metrics
+    are num_train, (num_val,) num_test, epochs_trained, (best_epoch,)
+    train_<metric>, (val_<metric>,) test_<metric>, and
+    test_<metric>_<condition> for every condition in condition_names; the
+    test logits (test videos, NUM_CLASSES) are the final probe's (its best
+    epoch with select_best).
     """
     def subset(index: np.ndarray) -> Tuple[torch.Tensor, torch.Tensor]:
         index_t = torch.tensor(index, dtype=torch.long)
@@ -988,14 +1291,15 @@ def evaluate_fold(
         ).items():
             metrics[f"test_{name}_{condition}"] = value
 
-    return metrics
+    return metrics, test_logits
 
 
 def train(config: Dict[str, Any]):
     """
     Train one probe per (noise level, layer, pooling) of one (model, mode)
     cache, once per fold, and append its fold-averaged metrics to
-    probe_metrics_<model>_<mode>.csv as soon as all its folds are trained.
+    probe_metrics_<model>_<mode>.csv (and, for phys2, its relative surprise
+    to the relative_surprise files) as soon as all its folds are trained.
     Within a noise level, the folds are the outer loop, so progress is
     logged once per fold.
     """
@@ -1012,7 +1316,16 @@ def train(config: Dict[str, Any]):
     poolings = list(cache_config["activation_pooling"])
 
     results_path = results_path_for(config)
-    done = prepare_results(results_path, config, num_folds)
+    # Relative surprise (phys2): pairs of every SceneIndex, and its files.
+    pairs = surprise_pairs(df) if config["dataset"] == PHYS2 else None
+    surprise_path = results_path_for(config, SURPRISE_PREFIX)
+    scenes_path = results_path_for(config, SURPRISE_SCENES_PREFIX)
+    done = prepare_results(
+        results_path,
+        config,
+        num_folds,
+        [surprise_path, scenes_path] if pairs is not None else [],
+    )
 
     conditions = df["condition"].to_numpy(dtype=str)
     condition_names = sorted(set(conditions))
@@ -1038,6 +1351,9 @@ def train(config: Dict[str, Any]):
         fold_metrics: Dict[Tuple[int, str], List[Dict[str, float]]] = {
             probe: [] for probe in todo
         }
+        fold_scenes: Dict[Tuple[int, str], List[pd.DataFrame]] = {
+            probe: [] for probe in todo
+        }
 
         for fold, (train_index, val_index, test_index) in enumerate(folds):
             if num_folds > 1:
@@ -1051,25 +1367,32 @@ def train(config: Dict[str, Any]):
 
             for layer, pooling in todo:
                 x = features[pooling][:, layers.index(layer)].float()
-                fold_metrics[(layer, pooling)].append(
-                    evaluate_fold(
-                        x,
-                        labels,
-                        conditions,
-                        condition_names,
-                        train_index,
-                        val_index,
-                        test_index,
-                        config,
-                        device,
-                    )
+                metrics, test_logits = evaluate_fold(
+                    x,
+                    labels,
+                    conditions,
+                    condition_names,
+                    train_index,
+                    val_index,
+                    test_index,
+                    config,
+                    device,
                 )
+                fold_metrics[(layer, pooling)].append(metrics)
+
+                if pairs is not None:
+                    fold_scenes[(layer, pooling)].append(
+                        relative_surprise(test_logits, test_index, pairs, len(df)).assign(
+                            fold=fold + 1
+                        )
+                    )
 
                 if fold < num_folds - 1:
                     continue
 
-                # Last fold: the probe is finished, write its row.
+                # Last fold: the probe is finished, write its rows.
                 metrics = fold_metrics.pop((layer, pooling))
+                scenes = fold_scenes.pop((layer, pooling))
                 identity = {
                     "model": config["model"],
                     "dataset": config["dataset"],
@@ -1081,6 +1404,35 @@ def train(config: Dict[str, Any]):
                     "pooling": pooling,
                     "feature_dim": x.shape[1],
                 }
+
+                # Surprise first: the metrics row marks the probe done.
+                if pairs is not None:
+                    scene_columns = [
+                        "fold",
+                        "SceneIndex",
+                        "scene",
+                        "condition",
+                        "num_pairs",
+                        "rel_surprise_logit",
+                        "rel_surprise_sigmoid",
+                    ]
+                    append_rows(
+                        scenes_path,
+                        [
+                            {**identity, **row}
+                            for row in pd.concat(scenes)[scene_columns].to_dict("records")
+                        ],
+                    )
+                    append_rows(
+                        surprise_path,
+                        [
+                            {
+                                **identity,
+                                **cv_columns,
+                                **summarize_surprise(scenes, condition_names),
+                            }
+                        ],
+                    )
 
                 append_rows(
                     results_path,
