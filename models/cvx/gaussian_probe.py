@@ -23,7 +23,9 @@ cosine similarity between the test activations of every pair of seeds,
 unrelated to the probes, goes to seed_cosine_similarity.csv. Every test
 video's probe score and surprise go to probe_scores.csv, and the paired
 (impossible vs possible) surprise metrics of surprise.py to
-probe_surprise.csv.
+probe_surprise.csv. With feature_pooling="chunks", every output file name
+gets a suffix such as _chunks3 (probe_eval_chunks3.csv, ...), so mean and
+chunk runs can share an output_dir.
 
 Feature pooling (config feature_pooling, default "mean"):
     mean    one (dim,) vector per video. Reads mean-pooled caches as is, or
@@ -701,7 +703,9 @@ def evaluate(config: Dict[str, Any]):
     )
 
     output_dir.mkdir(parents=True, exist_ok=True)
-    results_path = output_dir / "probe_eval.csv"
+    # Chunk runs get a suffix (e.g. _chunks3) so they don't overwrite the mean results.
+    suffix = feature_suffix(config)
+    results_path = output_dir / f"probe_eval{suffix}.csv"
     results.to_csv(results_path, index=False)
     LOGGER.info("Saved results to: %s", results_path)
 
@@ -717,7 +721,7 @@ def evaluate(config: Dict[str, Any]):
             .to_string(float_format="%.4f"),
         )
 
-    similarity_path = output_dir / "seed_cosine_similarity.csv"
+    similarity_path = output_dir / f"seed_cosine_similarity{suffix}.csv"
     similarities.to_csv(similarity_path, index=False)
     LOGGER.info("Saved seed cosine similarity to: %s", similarity_path)
 
