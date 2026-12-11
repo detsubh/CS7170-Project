@@ -341,21 +341,28 @@ def as_list(value: Any) -> List[Any]:
     return list(dict.fromkeys(values))
 
 
-def load_probe_config(path: Union[str, Path] = CONFIG_PATH) -> Dict[str, Any]:
+def load_probe_config(
+    path: Union[str, Path] = CONFIG_PATH,
+    section: str = "probe",
+    overrides: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
     """
-    The probe section of args.yaml as one dict: its data and train keys plus
-    metrics, validated, with dataset, optimizer, and metrics in canonical
-    form. model and mode become the lists models and modes (canonical,
-    deduplicated); run_config picks one combination of them.
+    A probe section of args.yaml (probe by default; seed_probe.py reads
+    seed_probe) as one dict: its data and train keys plus metrics,
+    validated, with dataset, optimizer, and metrics in canonical form. model
+    and mode become the lists models and modes (canonical, deduplicated);
+    run_config picks one combination of them. overrides replace data keys
+    before validation (e.g. a fixed dataset and mode).
     """
     with open(path, "r", encoding="utf-8") as file:
-        section = yaml.safe_load(file)["probe"]
+        settings = yaml.safe_load(file)[section]
 
     config = {
-        **(section.get("data") or {}),
-        **(section.get("train") or {}),
+        **(settings.get("data") or {}),
+        **(overrides or {}),
+        **(settings.get("train") or {}),
         "metrics": [
-            str(name).strip().lower() for name in section.get("metrics") or ["accuracy"]
+            str(name).strip().lower() for name in settings.get("metrics") or ["accuracy"]
         ],
     }
 
@@ -363,7 +370,7 @@ def load_probe_config(path: Union[str, Path] = CONFIG_PATH) -> Dict[str, Any]:
 
     if config["dataset"] not in DATASETS:
         raise ValueError(
-            f"probe.data.dataset must be one of {DATASETS}, got {config['dataset']!r}."
+            f"{section}.data.dataset must be one of {DATASETS}, got {config['dataset']!r}."
         )
 
     config["models"] = as_list(

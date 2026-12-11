@@ -22,7 +22,10 @@ logging.basicConfig(
 
 LOGGER = logging.getLogger("cogvideox")
 
-DEFAULT_CONFIG_PATH = Path(__file__).with_name("inference_args.yaml")
+# Every script's settings live in one file; the model and generation settings
+# are its inference section.
+DEFAULT_CONFIG_PATH = Path(__file__).with_name("args.yaml")
+INFERENCE_SECTION = "inference"
 
 # Models load_config_pipeline can load. VideoREPA-2b is CogVideoX-2b with a
 # fine-tuned transformer (https://huggingface.co/aHapBean/VideoREPA).
@@ -85,21 +88,23 @@ def load_yaml(config_path: str) -> Dict[str, Any]:
     return data
 
 
-def load_inference_config(config_path: str) -> InferenceConfig:
+def load_inference_config(
+    config_path: str = str(DEFAULT_CONFIG_PATH),
+) -> InferenceConfig:
     """
-    Build an InferenceConfig from the YAML config.
+    Build an InferenceConfig from the inference section of the YAML config
+    (args.yaml by default).
 
-    The prompt comes from pipeline.input.prompt, the input video path from
-    pipeline.input.video_path, the output video path from
-    pipeline.output.result_path, and everything else from the inference
-    section. Keys missing from the inference section keep their defaults.
+    The section holds prompt, video_path (input video), result_path (output
+    video) and the InferenceConfig settings. Keys missing from it keep their
+    defaults.
     """
     data = load_yaml(config_path)
+    settings = dict(data.get(INFERENCE_SECTION) or {})
 
-    pipeline = data.get("pipeline") or {}
-    inputs = pipeline.get("input") or {}
-    outputs = pipeline.get("output") or {}
-    settings = dict(data.get("inference") or {})
+    prompt = settings.pop("prompt", None)
+    result_path = settings.pop("result_path", None)
+    video_path = settings.pop("video_path", None)
 
     allowed = {field.name for field in fields(InferenceConfig)}
     allowed -= {"prompt", "output_video", "video_path"}
@@ -107,20 +112,20 @@ def load_inference_config(config_path: str) -> InferenceConfig:
 
     if unknown:
         raise ValueError(
-            f"Unknown keys in the 'inference' section of {config_path}: "
-            f"{', '.join(unknown)}"
+            f"Unknown keys in the '{INFERENCE_SECTION}' section of "
+            f"{config_path}: {', '.join(unknown)}"
         )
 
-    prompt = inputs.get("prompt")
-
     if not prompt:
-        raise ValueError(f"pipeline.input.prompt must be set in {config_path}.")
+        raise ValueError(
+            f"{INFERENCE_SECTION}.prompt must be set in {config_path}."
+        )
 
-    if outputs.get("result_path"):
-        settings["output_video"] = outputs["result_path"]
+    if result_path:
+        settings["output_video"] = result_path
 
-    if inputs.get("video_path"):
-        settings["video_path"] = inputs["video_path"]
+    if video_path:
+        settings["video_path"] = video_path
 
     return InferenceConfig(prompt=prompt, **settings)
 

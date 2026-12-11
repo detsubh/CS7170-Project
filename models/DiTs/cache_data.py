@@ -14,6 +14,12 @@ fw_noised
     per video (independent of batching), shared by every timestep, as in
     recon.py's gaussian method. One activation per (timestep, layer,
     pooling), keyed t<t>_layer<l>_<pooling>.
+    gaussian_seed is one seed or a list of seeds. A list gives one complete
+    cache per seed, <output_root>/seed<s>/<model>_fw_noised/<split>, each in
+    the single-seed format (its cache_config.json records its
+    gaussian_seed); every video is VAE-encoded once and noised with each
+    seed in turn. One int keeps the single cache at
+    <output_root>/<model>_fw_noised/<split>.
 
 inv_noised
     DDIM inversion (method: ife, the Iteration-Free Fixed-Point Estimator
@@ -29,7 +35,8 @@ on the GPU with every activation_pooling: mean -> (1920,); spatial_mean
 drops the first of the 13 latent frames and averages each chunk of
 spatial_pooling_stride frames over frames and space -> (3, 1920) for a
 stride of 4. The cache goes to <output_root>/<model>_<mode>/<split>, e.g.
-<output_root>/CogVideoX-2b_fw_noised/Main.
+<output_root>/CogVideoX-2b_fw_noised/Main (fw_noised with a list of seeds:
+<output_root>/seed<s>/CogVideoX-2b_fw_noised/Main).
 
 cache_data.dataset selects the videos:
     phys2       IntPhys2: <data_root>/<split>/metadata.csv (split defaults to
@@ -49,7 +56,7 @@ cache_data.dataset selects the videos:
 The cache files have the same format for both datasets.
 
 Shared settings (data_root, output_root, null_text_embedding_path,
-batch_size, num_workers, overwrite, inference_config, model, dataset) sit at
+batch_size, num_workers, overwrite, model, dataset) sit at
 the top of the cache_data section; a mode's own section overrides them.
 
 With an empty prompt (both modes), the T5 embedding of "" is read from
@@ -77,7 +84,7 @@ otherwise. cache_config.json records the model; a cache dir never mixes
 models (caches from before this setting count as CogVideoX-2b).
 
 Settings are in the cache_data section of args.yaml; model settings (model
-paths, num_frames, height, width) come from inference_args.yaml.
+paths, num_frames, height, width) come from its inference section.
 
     python cache_data.py
 """
@@ -103,6 +110,7 @@ from get_activations import ActivationRecorder
 from recon import CogVideoXODE, ife_states, timestep_grid
 from utils import (
     COGVIDEOX_2B,
+    DEFAULT_CONFIG_PATH,
     DEFAULT_MODEL,
     LOGGER,
     load_config_pipeline,
@@ -641,9 +649,23 @@ def resolve_prompt_embeds(
 # ---------------------------------------------------------------------------
 
 
-def output_dir_for(config: Dict[str, Any]) -> Path:
-    """<output_root>/<model>_<mode>: one model's cache root for one mode."""
-    return Path(config["output_root"]) / f"{model_of(config)}_{config['mode']}"
+# One cache a run writes: its <model>_<mode> directory and the settings that
+# go to cache_config.json. fw_noised with a list of seeds writes one per seed.
+CacheVariant = Tuple[Path, Dict[str, Any]]
+
+
+def output_dir_for(config: Dict[str, Any], seed: Optional[int] = None) -> Path:
+    """
+    <output_root>/<model>_<mode>: one model's cache root for one mode, or
+    <output_root>/seed<seed>/<model>_<mode> for one seed of a multi-seed
+    fw_noised run.
+    """
+    root = Path(config["output_root"])
+
+    if seed is not None:
+        root = root / f"seed{int(seed)}"
+
+    return root / f"{model_of(config)}_{config['mode']}"
 
 
 def prepare_cache_dir(
@@ -682,69 +704,94 @@ def prepare_cache_dir(
 
 def run_splits(
     config: Dict[str, Any],
-    output_dir: Path,
-    cache_config: Dict[str, Any],
+    variants: Sequence[CacheVariant],
     splits: Dict[str, pd.DataFrame],
     encode_fn: Callable[[pd.DataFrame], None],
 ):
     """
-    Cache several splits jointly: each split gets its own directory
-    <output_dir>/<split> with its own cache_config.json (cache_config plus
-    split), videos/, and metadata.csv, but the not-yet-cached videos of all
-    splits go through encode_fn(todo) in one pass. todo has a cache_path
-    column with each video's absolute cache file. Each split's index is
-    written last.
+    Cache several splits into one or more caches (variants) jointly: each
+    (variant, split) gets its own directory <output_dir>/<split> with its own
+    cache_config.json (the variant's settings plus split), videos/, and
+    metadata.csv, but every video still missing from at least one variant
+    goes through encode_fn(todo) once, in one pass over all splits. todo has
+    a split column and a pending column: {variant index: absolute cache
+    file} of the variants that still need the video. Each index is written
+    last.
     """
-    dataset = cache_config["dataset"]
+    dataset = variants[0][1]["dataset"]
     columns = METADATA_COLUMNS + EXTRA_COLUMNS[dataset]
     todos = []
 
     for split, df in splits.items():
-        split_dir = cache_dir_for(output_dir, split)
-        prepare_cache_dir(
-            split_dir, {**cache_config, "split": split}, config["overwrite"]
-        )
+        pending = [{} for _ in range(len(df))]
 
-        # Leftovers of saves interrupted in an earlier run; their videos have
-        # no .pt yet, so they are encoded again below.
-        for tmp_path in (split_dir / VIDEOS_DIR).glob(f"*{TMP_SUFFIX}"):
-            tmp_path.unlink()
-
-        df["cache_path"] = [str(split_dir / path) for path in df["cache_file"]]
-        is_cached = df["cache_path"].map(lambda path: Path(path).is_file())
-        todo = df if config["overwrite"] else df[~is_cached]
-        num_cached = int(is_cached.sum())
-
-        LOGGER.info(
-            "%s %s: %d videos | %d already cached, skipped | %d left to encode "
-            "| cache at %s",
-            dataset,
-            split,
-            len(df),
-            len(df) - len(todo),
-            len(todo),
-            split_dir,
-        )
-
-        if config["overwrite"] and num_cached:
-            LOGGER.info(
-                "overwrite=True: re-encoding %d cached %s videos.", num_cached, split
+        for index, (output_dir, cache_config) in enumerate(variants):
+            split_dir = cache_dir_for(output_dir, split)
+            prepare_cache_dir(
+                split_dir, {**cache_config, "split": split}, config["overwrite"]
             )
 
-        todos.append(todo)
+            # Leftovers of saves interrupted in an earlier run; their videos
+            # have no .pt yet, so they are encoded again below.
+            for tmp_path in (split_dir / VIDEOS_DIR).glob(f"*{TMP_SUFFIX}"):
+                tmp_path.unlink()
+
+            num_cached = 0
+
+            for row, cache_file in enumerate(df["cache_file"]):
+                cache_path = split_dir / cache_file
+                is_cached = cache_path.is_file()
+                num_cached += is_cached
+
+                if config["overwrite"] or not is_cached:
+                    pending[row][index] = str(cache_path)
+
+            num_left = len(df) if config["overwrite"] else len(df) - num_cached
+
+            LOGGER.info(
+                "%s %s: %d videos | %d already cached, skipped | %d left to "
+                "encode | cache at %s",
+                dataset,
+                split,
+                len(df),
+                len(df) - num_left,
+                num_left,
+                split_dir,
+            )
+
+            if config["overwrite"] and num_cached:
+                LOGGER.info(
+                    "overwrite=True: re-encoding %d cached %s videos in %s.",
+                    num_cached,
+                    split,
+                    split_dir,
+                )
+
+        todo = df.assign(
+            split=split, pending=pd.Series(pending, index=df.index, dtype=object)
+        )
+        todos.append(todo[todo["pending"].map(bool)])
 
     todo = pd.concat(todos, ignore_index=True)
 
     if len(todo):
+        if len(variants) > 1:
+            LOGGER.info(
+                "%d videos to encode once each for %d caches.",
+                len(todo),
+                len(variants),
+            )
+
         encode_fn(todo)
 
     # Written last: data.py treats a split without it as incomplete.
-    for split, df in splits.items():
-        metadata_path = cache_dir_for(output_dir, split) / METADATA_FILE
-        tmp_path = metadata_path.with_name(metadata_path.name + TMP_SUFFIX)
-        df[columns].to_csv(tmp_path, index=False)
-        tmp_path.replace(metadata_path)
-        LOGGER.info("Saved metadata to: %s", metadata_path)
+    for output_dir, _ in variants:
+        for split, df in splits.items():
+            metadata_path = cache_dir_for(output_dir, split) / METADATA_FILE
+            tmp_path = metadata_path.with_name(metadata_path.name + TMP_SUFFIX)
+            df[columns].to_csv(tmp_path, index=False)
+            tmp_path.replace(metadata_path)
+            LOGGER.info("Saved metadata to: %s", metadata_path)
 
 
 # ---------------------------------------------------------------------------
@@ -901,13 +948,34 @@ def collect_pooled(
 # ---------------------------------------------------------------------------
 
 
+def resolve_gaussian_seeds(value: Any) -> Tuple[List[int], bool]:
+    """
+    (seeds, one_cache_per_seed) from fw_noised.gaussian_seed: a list gives
+    its seeds (deduplicated, in the given order) with one cache per seed;
+    one int gives [seed] in the single-cache layout.
+    """
+    if isinstance(value, (list, tuple)):
+        seeds = list(dict.fromkeys(int(seed) for seed in value))
+
+        if not seeds:
+            raise ValueError("gaussian_seed must name at least one seed.")
+
+        return seeds, True
+
+    return [int(value)], False
+
+
 def build_forward_cache_config(
     config: Dict[str, Any],
     inference_config,
     num_blocks: int,
     num_train_timesteps: int,
+    gaussian_seed: int,
 ) -> Dict[str, Any]:
-    """Settings that define a forward-noising cache; written to cache_config.json."""
+    """
+    Settings that define the forward-noising cache of one gaussian_seed;
+    written to cache_config.json.
+    """
     timesteps = sorted({int(timestep) for timestep in config["noise_timesteps"]})
 
     if not timesteps or timesteps[0] < 0 or timesteps[-1] >= num_train_timesteps:
@@ -919,9 +987,32 @@ def build_forward_cache_config(
     return {
         **build_activation_cache_config(config, inference_config, num_blocks),
         "noising": "forward",
-        "gaussian_seed": int(config.get("gaussian_seed", 0)),
+        "gaussian_seed": int(gaussian_seed),
         "noise_timesteps": timesteps,
     }
+
+
+def build_forward_variants(
+    config: Dict[str, Any],
+    inference_config,
+    num_blocks: int,
+    num_train_timesteps: int,
+) -> List[CacheVariant]:
+    """
+    The forward-noising caches of a run: one per seed of a gaussian_seed
+    list (under seed<s>/), or the single cache of one int seed.
+    """
+    seeds, per_seed = resolve_gaussian_seeds(config.get("gaussian_seed", 0))
+
+    return [
+        (
+            output_dir_for(config, seed if per_seed else None),
+            build_forward_cache_config(
+                config, inference_config, num_blocks, num_train_timesteps, seed
+            ),
+        )
+        for seed in seeds
+    ]
 
 
 def forward_batch_activations(
@@ -1035,6 +1126,23 @@ def build_inverse_cache_config(
     }
 
 
+def build_inverse_variants(
+    config: Dict[str, Any],
+    inference_config,
+    num_blocks: int,
+    num_train_timesteps: int,
+) -> List[CacheVariant]:
+    """The single inverse-noising cache of a run."""
+    return [
+        (
+            output_dir_for(config),
+            build_inverse_cache_config(
+                config, inference_config, num_blocks, num_train_timesteps
+            ),
+        )
+    ]
+
+
 def inverse_batch_activations(
     pipe,
     latents: torch.Tensor,
@@ -1108,8 +1216,9 @@ def inverse_batch_activations(
 BatchFn = Callable[..., Dict[str, torch.Tensor]]
 
 
-def log_activation_settings(cache_config: Dict[str, Any], pipe):
+def log_activation_settings(variants: Sequence[CacheVariant], pipe):
     blocks = pipe.transformer.transformer_blocks
+    cache_config = variants[0][1]
 
     if cache_config["noising"] == "inverse":
         noising = (
@@ -1119,9 +1228,10 @@ def log_activation_settings(cache_config: Dict[str, Any], pipe):
             f"{cache_config['step_timesteps']}"
         )
     else:
+        seeds = [variant_config["gaussian_seed"] for _, variant_config in variants]
         noising = (
             f"forward Gaussian noise (gaussian_seed "
-            f"{cache_config['gaussian_seed']}) | timesteps "
+            f"{seeds[0] if len(seeds) == 1 else seeds}) | timesteps "
             f"{cache_config['noise_timesteps']}"
         )
 
@@ -1140,7 +1250,7 @@ def log_activation_settings(cache_config: Dict[str, Any], pipe):
 
 def encode_activation_videos(
     todo: pd.DataFrame,
-    cache_config: Dict[str, Any],
+    variants: Sequence[CacheVariant],
     pipe,
     device: str,
     config: Dict[str, Any],
@@ -1148,12 +1258,16 @@ def encode_activation_videos(
     batch_fn: BatchFn,
 ):
     """
-    Encode every video in todo (of any split), compute its pooled
-    activations with batch_fn, and save them to its cache_path, one file per
-    video. prompt_embeds come from prepare_prompt_embeds; None encodes the
-    prompt with the pipeline's T5.
+    VAE-encode every video in todo (of any split) once and, for each variant
+    still pending for it (todo's pending column, from run_splits), compute
+    its pooled activations with batch_fn under that variant's settings (e.g.
+    its gaussian_seed) and save them to the variant's cache file, one file
+    per video. The variants differ only in their noising, so they share the
+    video settings and prompt. prompt_embeds come from
+    prepare_prompt_embeds; None encodes the prompt with the pipeline's T5.
     """
-    log_activation_settings(cache_config, pipe)
+    log_activation_settings(variants, pipe)
+    cache_config = variants[0][1]
 
     with torch.inference_mode():
         prompt_embeds = resolve_prompt_embeds(
@@ -1161,40 +1275,54 @@ def encode_activation_videos(
         )
 
     loader = make_video_loader(todo, cache_config, config)
-    splits = "+".join(todo["cache_path"].map(lambda path: Path(path).parents[1].name).unique())
+    splits = "+".join(todo["split"].unique())
 
     for video, indices in tqdm(
         loader, desc=f"Caching {cache_config['dataset']} {config['mode']} {splits}"
     ):
+        rows = [todo.iloc[index] for index in indices.tolist()]
+
         with torch.inference_mode():
             latents = encode_video(pipe, video)
-            activations = batch_fn(pipe, latents, prompt_embeds, cache_config, device)
 
-        for i, index in enumerate(indices.tolist()):
-            row = todo.iloc[index]
+        for variant, (_, variant_config) in enumerate(variants):
+            # Videos of the batch that this variant still needs. The noise is
+            # drawn per video, so running the whole batch doesn't change it.
+            needed = [i for i, row in enumerate(rows) if variant in row["pending"]]
 
-            # clone() so each file stores only its own slice of the batch.
-            save_cache_file(
-                Path(row["cache_path"]),
-                row,
-                {
-                    "activations": {
-                        key: value[i].clone() for key, value in activations.items()
+            if not needed:
+                continue
+
+            with torch.inference_mode():
+                activations = batch_fn(
+                    pipe, latents, prompt_embeds, variant_config, device
+                )
+
+            for i in needed:
+                # clone() so each file stores only its own slice of the batch.
+                save_cache_file(
+                    Path(rows[i]["pending"][variant]),
+                    rows[i],
+                    {
+                        "activations": {
+                            key: value[i].clone()
+                            for key, value in activations.items()
+                        },
                     },
-                },
-            )
+                )
 
 
 def cache_activation_split(
     config: Dict[str, Any],
-    build_config_fn: Callable[..., Dict[str, Any]],
+    build_variants_fn: Callable[..., List[CacheVariant]],
     batch_fn: BatchFn,
 ):
     """
     Cache the pooled activations of the dataset's splits in one mode (IntPhys2:
-    one split; Physion++: readout_data and test_data, jointly).
+    one split; Physion++: readout_data and test_data, jointly) into every
+    cache build_variants_fn gives (fw_noised: one per gaussian_seed).
     """
-    inference_config = load_inference_config(config["inference_config"])
+    inference_config = load_inference_config(DEFAULT_CONFIG_PATH)
 
     # Read (and checked) before the model is loaded, so data errors show up
     # early.
@@ -1213,7 +1341,7 @@ def cache_activation_split(
         model=model_of(config),
     )
 
-    cache_config = build_config_fn(
+    variants = build_variants_fn(
         config,
         inference_config,
         num_blocks=len(pipe.transformer.transformer_blocks),
@@ -1222,12 +1350,11 @@ def cache_activation_split(
 
     run_splits(
         config,
-        output_dir_for(config),
-        cache_config,
+        variants,
         splits,
         lambda todo: encode_activation_videos(
             todo,
-            cache_config,
+            variants,
             pipe,
             device,
             config,
@@ -1243,12 +1370,12 @@ def cache_activation_split(
 MODES = {
     "fw_noised": partial(
         cache_activation_split,
-        build_config_fn=build_forward_cache_config,
+        build_variants_fn=build_forward_variants,
         batch_fn=forward_batch_activations,
     ),
     "inv_noised": partial(
         cache_activation_split,
-        build_config_fn=build_inverse_cache_config,
+        build_variants_fn=build_inverse_variants,
         batch_fn=inverse_batch_activations,
     ),
 }
@@ -1275,7 +1402,7 @@ def merge_config(config_all: Dict[str, Any], mode: str) -> Dict[str, Any]:
 
 
 def main():
-    with open("args.yaml", "r") as f:
+    with open(DEFAULT_CONFIG_PATH, "r", encoding="utf-8") as f:
         config_all = yaml.safe_load(f)["cache_data"]
         mode = config_all["mode"]
 
@@ -1283,12 +1410,18 @@ def main():
         raise ValueError(f"mode must be one of {list(MODES)}, got {mode!r}.")
 
     config = merge_config(config_all, mode)
+    seeds, per_seed = resolve_gaussian_seeds(config.get("gaussian_seed", 0))
+    output_dirs = (
+        [output_dir_for(config, seed) for seed in seeds]
+        if mode == "fw_noised" and per_seed
+        else [output_dir_for(config)]
+    )
     LOGGER.info(
         "Caching %s %s with %s into %s.",
         config["dataset"],
         mode,
         config["model"],
-        output_dir_for(config),
+        ", ".join(str(path) for path in output_dirs),
     )
 
     MODES[mode](config)

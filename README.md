@@ -32,7 +32,7 @@ how much the baseline's internal representations already encode intuitive physic
 │   │   ├── diffusion.py        # VAE encode/decode, noising, DDIM inversion and denoising
 │   │   ├── video_processing.py # Video loading and VAE preprocessing
 │   │   ├── utils.py            # Config loading, device/dtype selection, pipeline loading
-│   │   ├── inference_args.yaml # Model, prompt, input/output paths, generation settings
+│   │   ├── args.yaml           # All settings; its inference section holds model, prompt, input/output paths, generation settings
 │   │   ├── act_args.yaml       # Layers, timestep, prompt and seed for get_activations.py
 │   │   └── requirements.txt    # Python dependencies
 │   └── video-repa/             # VideoREPA-2B (CogVideoX-2B with a fine-tuned transformer)
@@ -45,7 +45,7 @@ how much the baseline's internal representations already encode intuitive physic
 
 ### Shared modules (`models/cvx`)
 
-- **`utils.py`** reads `inference_args.yaml`, picks the device and dtype (falling back to
+- **`utils.py`** reads the `inference` section of `args.yaml`, picks the device and dtype (falling back to
   float32 on CPU), and loads `CogVideoXPipeline` from Hugging Face (`THUDM/CogVideoX-2b`
   by default) or a local directory, with VAE slicing/tiling and optional sequential CPU
   offloading.
@@ -60,8 +60,8 @@ how much the baseline's internal representations already encode intuitive physic
 
 ### Generation
 
-- **`models/cvx/inference.py`** generates a video from the prompt in
-  `inference_args.yaml` and saves it as an MP4.
+- **`models/cvx/inference.py`** generates a video from the prompt in the
+  `inference` section of `args.yaml` and saves it as an MP4.
 - **`models/video-repa/run.py`** loads the fine-tuned VideoREPA-2B transformer
   ([`aHapBean/VideoREPA`](https://huggingface.co/aHapBean/VideoREPA), subfolder
   `VideoREPA_2B/transformer`) and combines it with the VAE, T5 text encoder, tokenizer and
@@ -123,7 +123,7 @@ pip install pandas tqdm   # used by the probing scripts, not yet in requirements
 
 The same environment is used for both models. A CUDA GPU is strongly recommended;
 on CPU the scripts fall back to float32 and run extremely slowly.
-`inference_args.yaml` currently sets `local_files_only: true`, so model weights must already
+The `inference` section of `args.yaml` currently sets `local_files_only: true`, so model weights must already
 be in the Hugging Face cache or a local directory. Set it to `false` to download them on
 the first run.
 
@@ -134,7 +134,7 @@ them; pass `--config` to use a different file.
 
 ```bash
 cd models/cvx
-python inference.py --config inference_args.yaml              # CogVideoX-2B video
+python inference.py --config args.yaml                        # CogVideoX-2B video
 python get_activations.py --video_path ./clip.mp4             # activations -> ./features
 python read_activation.py
 
