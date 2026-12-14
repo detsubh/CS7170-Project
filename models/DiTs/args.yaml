@@ -48,7 +48,7 @@ inference:
 recon:
   # Videos and their captions, paired by index.
   video_paths : 
-    - /courses/CS7170.202710/students/de.t/data/open-vid/part_108/c-hN6JsjfoI_7_0to548.mp4
+    - /path/to/videos/example.mp4
 
   captions :
     - In the video, a man and a woman are in a kitchen, preparing food together. The man is wearing a green apron and has glasses on, while the woman is wearing a red shirt and a green glove. They are standing in front of a stove, which has a pot on it. The kitchen is well-equipped with various appliances and utensils, including a sink, a refrigerator, and a bowl. The man is gesturing towards the woman, possibly giving her instructions or showing her how to do something. The woman is looking at the man, indicating that she is paying attention to what he is saying. The overall atmosphere of the video is one of collaboration and learning, as the two individuals work together to prepare a meal.
@@ -93,9 +93,9 @@ cache_data:
   model: 'CogVideoX-2b' # can take values 'Video-repa-2b' or 'CogVideoX-2b'
   dataset : 'phys2' # can take values 'physion_pp' or 'phys2'
 
-  data_root: /courses/CS7170.202710/students/de.t/data/phys2/
-  output_root: /courses/CS7170.202710/students/de.t/code/cached_data/phys2/fw_noised_seeds
-  null_text_embedding_path: /courses/CS7170.202710/students/de.t/code/models/cvx/null_text_embedding.pt
+  data_root: /path/to/data/IntPhys2/
+  output_root: /path/to/cache/phys2/fw_noised_seeds
+  null_text_embedding_path: ./null_text_embedding.pt
 
   batch_size: 1
   num_workers: 2
@@ -132,10 +132,10 @@ cache_data:
     
 
 preprocess_physion:
-  readout_data_root: D:\Studies\northeastern\Semester Materials\Fall 26\Multimodal Video\project\items\data\readout_data_physion
-  test_data_root: D:\Studies\northeastern\Semester Materials\Fall 26\Multimodal Video\project\items\data\test_data_physion
-  output_readout_data_root: D:\Studies\northeastern\Semester Materials\Fall 26\Multimodal Video\project\items\data\processed_physion_pp\readout_data
-  output_test_data_root: D:\Studies\northeastern\Semester Materials\Fall 26\Multimodal Video\project\items\data\processed_physion_pp\test_data
+  readout_data_root: /path/to/data/readout_data_physion
+  test_data_root: /path/to/data/test_data_physion
+  output_readout_data_root: /path/to/data/processed_physion_pp/readout_data
+  output_test_data_root: /path/to/data/processed_physion_pp/test_data
   categories: ['mass_dominoes_pp', 'deform_clothhit_pp']
   overwrite: False
 
@@ -144,12 +144,12 @@ probe:
     dataset: 'physion_pp' # can take values 'physion_pp' or 'phys2'
     mode: ['inv_noised', 'fw_noised']
     model: ['CogVideoX-2b', 'Video-repa-2b'] #should be only from the list ['CogVideoX-2b', 'Video-repa-2b']
-    #train_root: /courses/CS7170.202710/students/de.t/code/cached_data/phys2/ # subfolder should be model_mode
-    #test_root: /courses/CS7170.202710/students/de.t/code/cached_data/phys2/ # None for phys2
-    train_root: /courses/CS7170.202710/students/de.t/code/cached_data/physion_pp/
-    test_root: /courses/CS7170.202710/students/de.t/code/cached_data/physion_pp/
-    intphy2_metadata_path: /courses/CS7170.202710/students/de.t/code/cached_data/phys2/metadata.csv # phys2 only: one metadata.csv (raw IntPhys2 or cache format) for all models and modes, instead of each <model>_<mode>/Main/metadata.csv; null to use those
-    result_output_root: /courses/CS7170.202710/students/de.t/items/probe_results
+    #train_root: /path/to/cache/phys2/ # subfolder should be model_mode
+    #test_root: /path/to/cache/phys2/ # None for phys2
+    train_root: /path/to/cache/physion_pp/
+    test_root: /path/to/cache/physion_pp/
+    intphy2_metadata_path: /path/to/cache/phys2/metadata.csv # phys2 only: one metadata.csv (raw IntPhys2 or cache format) for all models and modes, instead of each <model>_<mode>/Main/metadata.csv; null to use those
+    result_output_root: /path/to/probe_results
     cv_folds: 4 # number of cross-validation folds to be used only with phys2 dataset
     cv_seed: 42 # seed for the phys2 cross-validation folds and early-stopping validation split (unused for physion_pp)
   train:
@@ -173,11 +173,11 @@ seed_probe:
   data:
     model: ['CogVideoX-2b'] #should be only from the list ['CogVideoX-2b', 'Video-repa-2b']
     # Holds one seed<s>/<model>_fw_noised cache per noise seed (cache_data.py with a list of gaussian_seed).
-    train_root: /courses/CS7170.202710/students/de.t/code/cached_data/phys2/fw_noised_seeds
+    train_root: /path/to/cache/phys2/fw_noised_seeds
     # Seeds to probe; null uses every seed<s> folder under train_root.
     seeds: null
-    intphy2_metadata_path: /courses/CS7170.202710/students/de.t/code/cached_data/phys2/metadata.csv
-    result_output_root: /courses/CS7170.202710/students/de.t/items/probe_results/fw_noised_seeds
+    intphy2_metadata_path: /path/to/cache/phys2/metadata.csv
+    result_output_root: /path/to/probe_results/fw_noised_seeds
     cv_folds: 4 # scene-grouped cross-validation folds, shared by every seed
     cv_seed: 42 # seed for the cross-validation folds and the early-stopping validation split
   train:
