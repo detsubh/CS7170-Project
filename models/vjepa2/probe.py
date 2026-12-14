@@ -4,7 +4,7 @@
 Train and evaluate possible-vs-impossible linear probes on the V-JEPA 2
 cache written by cache_features.py.
 
-This reuses models/cvx/gaussian_probe.py unchanged and only supplies a
+This reuses models/DiTs/gaussian_probe.py unchanged and only supplies a
 V-JEPA 2 config: the cache has a single placeholder timestep and seed (0),
 so there is one probe per layer, and the cross-seed results and
 seed_cosine_similarity.csv are trivial.
@@ -24,7 +24,7 @@ from cache_features import NO_SEED, NO_TIMESTEP
 # gaussian_probe.py's `from utils import LOGGER, get_device` resolves to this
 # directory's utils.py (it comes first on sys.path), so cvx's diffusers-based
 # utils is never imported.
-sys.path.append(str(Path(__file__).resolve().parents[1] / "cvx"))
+sys.path.append(str(Path(__file__).resolve().parents[1] / "DiTs"))
 
 import gaussian_probe  # noqa: E402
 

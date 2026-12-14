@@ -3,11 +3,11 @@
 """
 CogVideoX-2B local inference.
 
-All settings are read from a YAML config (inference_args.yaml next to this
-script by default):
+All settings are read from the inference section of a YAML config
+(args.yaml next to this script by default):
 
     python inference.py
-    python inference.py --config inference_args.yaml
+    python inference.py --config args.yaml
 
 To also extract intermediate Transformer activations, use get_activations.py.
 
@@ -96,7 +96,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--config",
         type=str,
         default=str(DEFAULT_CONFIG_PATH),
-        help="Path to the inference YAML config.",
+        help="Path to the YAML config whose inference section is used.",
     )
 
     return parser

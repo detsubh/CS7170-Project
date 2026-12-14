@@ -10,13 +10,13 @@ history.
 
 | File | Role | CogVideoX counterpart |
 | --- | --- | --- |
-| `model_args.yaml` | Checkpoint, arch, input protocol (frames, first-frame drop, size), resize mode, dtype, layers | `inference_args.yaml` + `act_args.yaml` |
+| `model_args.yaml` | Checkpoint, arch, input protocol (frames, first-frame drop, size), resize mode, dtype, layers | `args.yaml` (inference section) + `act_args.yaml` |
 | `videomaev2_vit.py` | Vendored VideoMAEv2 ViT encoder (MIT, OpenGVLab) with VideoREPA's position-embedding interpolation | — |
 | `utils.py` | Config loading, device/dtype, checkpoint loading, encoder block lookup | `utils.py` |
 | `video_processing.py` | Same frame decoding/sampling as cvx; first-frame drop, bicubic resize, ImageNet normalization | `video_processing.py` |
 | `get_activations.py` | Encoder block outputs for one video → `features/layer_XX.pt` | `get_activations.py` |
 | `cache_features.py` | Encode IntPhys2 and cache pooled activations in the `data.py` format | `cache_data.py` (`fw_noised`) |
-| `probe.py` | Runs `models/cvx/gaussian_probe.py` with a VideoMAEv2 config | `gaussian_probe.py` |
+| `probe.py` | Runs `models/DiTs/gaussian_probe.py` with a VideoMAEv2 config | `gaussian_probe.py` |
 
 ## Checkpoint
 
@@ -95,7 +95,7 @@ score and surprise, `surprise = logit(impossible) - logit(possible)`) and
 `probe_surprise*.csv` (paired accuracy: surprise(impossible) > surprise(possible)
 within each `pair_by` group). If most groups are skipped for lacking a label,
 rerun with `pair_by="scene"`, or use
-`python ../cvx/surprise.py probes/probe_scores.csv --pair_by scene`.
+`python ../DiTs/surprise.py probes/probe_scores.csv --pair_by scene`.
 
 ## Usage
 

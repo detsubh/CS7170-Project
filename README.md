@@ -22,7 +22,7 @@ how much the baseline's internal representations already encode intuitive physic
 .
 ├── data.py                     # IntPhys2 cache format and PyTorch dataset for the probes
 ├── models/
-│   ├── cvx/                    # CogVideoX-2B
+│   ├── DiTs/                   # CogVideoX-2B and VideoREPA-2B
 │   │   ├── inference.py        # Text-to-video inference
 │   │   ├── get_activations.py  # Transformer activations for one input video
 │   │   ├── read_activation.py  # Example for loading a saved activation file
@@ -32,7 +32,7 @@ how much the baseline's internal representations already encode intuitive physic
 │   │   ├── diffusion.py        # VAE encode/decode, noising, DDIM inversion and denoising
 │   │   ├── video_processing.py # Video loading and VAE preprocessing
 │   │   ├── utils.py            # Config loading, device/dtype selection, pipeline loading
-│   │   ├── inference_args.yaml # Model, prompt, input/output paths, generation settings
+│   │   ├── args.yaml           # All settings; its inference section holds model, prompt, input/output paths, generation settings
 │   │   ├── act_args.yaml       # Layers, timestep, prompt and seed for get_activations.py
 │   │   └── requirements.txt    # Python dependencies
 │   └── video-repa/             # VideoREPA-2B (CogVideoX-2B with a fine-tuned transformer)
@@ -43,15 +43,16 @@ how much the baseline's internal representations already encode intuitive physic
 
 ## Components
 
-### Shared modules (`models/cvx`)
+### Shared modules (`models/DiTs`)
 
-- **`utils.py`** reads `inference_args.yaml`, picks the device and dtype (falling back to
+- **`utils.py`** reads the `inference` section of `args.yaml`, picks the device and dtype (falling back to
   float32 on CPU), and loads `CogVideoXPipeline` from Hugging Face (`THUDM/CogVideoX-2b`
   by default) or a local directory, with VAE slicing/tiling and optional sequential CPU
   offloading.
 - **`video_processing.py`** reads a video, samples a fixed number of frames uniformly,
   and resizes and normalises it into the `(batch, 3, frames, H, W)` layout in `[-1, 1]`
-  that the CogVideoX VAE expects.
+  that the CogVideoX VAE expects. Its `make_video_frame_grid(video_paths, fps)` helper
+  returns a labeled PIL image containing frames sampled at the requested rate.
 - **`diffusion.py`** wraps the pipeline's own VAE, scheduler and text encoder: VAE
   encoding/decoding, Gaussian forward noising, DDIM inversion and DDIM denoising on a
   shared timestep grid, text and rotary-embedding inputs for the Transformer, and
@@ -59,8 +60,8 @@ how much the baseline's internal representations already encode intuitive physic
 
 ### Generation
 
-- **`models/cvx/inference.py`** generates a video from the prompt in
-  `inference_args.yaml` and saves it as an MP4.
+- **`models/DiTs/inference.py`** generates a video from the prompt in the
+  `inference` section of `args.yaml` and saves it as an MP4.
 - **`models/video-repa/run.py`** loads the fine-tuned VideoREPA-2B transformer
   ([`aHapBean/VideoREPA`](https://huggingface.co/aHapBean/VideoREPA), subfolder
   `VideoREPA_2B/transformer`) and combines it with the VAE, T5 text encoder, tokenizer and
@@ -93,7 +94,7 @@ how much the baseline's internal representations already encode intuitive physic
    - **`inv_noised`** inverts each video's latents with DDIM inversion (IFE, from
      `recon.py`) and caches only the pooled Transformer activations at the requested
      noise-level steps and layers, with `mean` and/or `spatial_mean` pooling. These are
-     read with `CachedInverseActivationDataset` in `data.py`.
+     read with `CachedNoisedActivationDataset` in `data.py`.
 
    Interrupted runs resume where they stopped.
 2. **`data.py`** (repository root) defines that cache format and provides
@@ -123,13 +124,13 @@ pairs of Gaussian seeds and between inverse-DDIM and Gaussian activations.
 ```bash
 python -m venv .venv
 # Windows: .venv\Scripts\activate    Linux/macOS: source .venv/bin/activate
-pip install -r models/cvx/requirements.txt
+pip install -r requirements.txt
 pip install pandas tqdm   # used by the probing scripts, not yet in requirements.txt
 ```
 
 The same environment is used for both models. A CUDA GPU is strongly recommended;
 on CPU the scripts fall back to float32 and run extremely slowly.
-`inference_args.yaml` currently sets `local_files_only: true`, so model weights must already
+The `inference` section of `args.yaml` currently sets `local_files_only: true`, so model weights must already
 be in the Hugging Face cache or a local directory. Set it to `false` to download them on
 the first run.
 
@@ -139,8 +140,8 @@ The generation and activation scripts read their settings from the YAML files ne
 them; pass `--config` to use a different file.
 
 ```bash
-cd models/cvx
-python inference.py --config inference_args.yaml              # CogVideoX-2B video
+cd models/DiTs
+python inference.py --config args.yaml                        # CogVideoX-2B video
 python get_activations.py --video_path ./clip.mp4             # activations -> ./features
 python read_activation.py
 
@@ -154,7 +155,7 @@ function. That includes dataset, cache and output paths, which currently point
 to directories on the course cluster and need to be changed before running anywhere else.
 
 ```bash
-cd models/cvx
+cd models/DiTs
 python cache_data.py         # 1. cache IntPhys2 latents and activations (mode in args.yaml)
 python gaussian_probe.py     # 2. mode="train", then rerun with mode="eval"
 python recon.py              # DDIM inversion vs Gaussian noising round trip

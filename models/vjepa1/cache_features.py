@@ -3,7 +3,7 @@
 """
 Encode IntPhys2 videos once with the V-JEPA (v1) encoder and cache the pooled
 outputs of the chosen blocks with each video's label, condition, and scene,
-for linear probing. V-JEPA counterpart of models/cvx/cache_data.py (fw_noised);
+for linear probing. V-JEPA counterpart of models/DiTs/cache_data.py (fw_noised);
 the cache format is defined in data.py (codebase root), which reads it back.
 
 V-JEPA has no diffusion timestep or noise seed, so every activation is

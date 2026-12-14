@@ -4,7 +4,7 @@
 Encode IntPhys2 videos once with the VideoMAEv2 encoder (VideoREPA's teacher)
 and cache the pooled outputs of the chosen blocks with each video's label,
 condition, and scene, for linear probing. VideoMAEv2 counterpart of
-models/cvx/cache_data.py (fw_noised);
+models/DiTs/cache_data.py (fw_noised);
 the cache format is defined in data.py (codebase root), which reads it back.
 
 VideoMAEv2 has no diffusion timestep or noise seed, so every activation is

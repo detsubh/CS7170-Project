@@ -6,12 +6,12 @@ native in `transformers` ≥ 4.53).
 
 | File | Role | CogVideoX counterpart |
 | --- | --- | --- |
-| `model_args.yaml` | Checkpoint, frames, resolution, resize mode, dtype, layers | `inference_args.yaml` + `act_args.yaml` |
+| `model_args.yaml` | Checkpoint, frames, resolution, resize mode, dtype, layers | `args.yaml` (inference section) + `act_args.yaml` |
 | `utils.py` | Config loading, device/dtype, model loading, encoder block lookup | `utils.py` |
 | `video_processing.py` | Same frame decoding/sampling as cvx; resize + ImageNet normalization | `video_processing.py` |
 | `get_activations.py` | Encoder block outputs for one video → `features/layer_XX.pt` | `get_activations.py` |
 | `cache_features.py` | Encode IntPhys2 and cache pooled activations in the `data.py` format | `cache_data.py` (`fw_noised`) |
-| `probe.py` | Runs `models/cvx/gaussian_probe.py` with a V-JEPA 2 config | `gaussian_probe.py` |
+| `probe.py` | Runs `models/DiTs/gaussian_probe.py` with a V-JEPA 2 config | `gaussian_probe.py` |
 
 ## Differences from the CogVideoX pipeline
 

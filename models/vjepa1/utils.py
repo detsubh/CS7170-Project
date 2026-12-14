@@ -11,7 +11,7 @@ repo's evals/video_classification_frozen/eval.py (init_model and
 load_pretrained).
 
 LOGGER and get_device keep the same names so probe.py can reuse
-models/cvx/gaussian_probe.py, whose `from utils import LOGGER, get_device`
+models/DiTs/gaussian_probe.py, whose `from utils import LOGGER, get_device`
 resolves to this module when run from this directory.
 """
 

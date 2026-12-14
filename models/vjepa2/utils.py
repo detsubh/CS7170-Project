@@ -4,8 +4,8 @@
 Shared helpers for the V-JEPA 2 scripts: logging, YAML config loading,
 device and dtype selection, and model loading.
 
-Mirrors models/cvx/utils.py. LOGGER and get_device keep the same names so
-probe.py can reuse models/cvx/gaussian_probe.py, whose `from utils import
+Mirrors models/DiTs/utils.py. LOGGER and get_device keep the same names so
+probe.py can reuse models/DiTs/gaussian_probe.py, whose `from utils import
 LOGGER, get_device` resolves to this module when run from this directory.
 """
 

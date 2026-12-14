@@ -14,7 +14,7 @@ released checkpoints. The pipeline otherwise matches `models/vjepa2`.
 | `video_processing.py` | Same frame decoding/sampling as cvx; resize or jepa center crop + ImageNet normalization | `video_processing.py` |
 | `get_activations.py` | Encoder block outputs for one video → `features/layer_XX.pt` | `get_activations.py` |
 | `cache_features.py` | Encode IntPhys2 and cache pooled activations in the `data.py` format | `cache_data.py` (`fw_noised`) |
-| `probe.py` | Runs `models/cvx/gaussian_probe.py` with a V-JEPA config | `gaussian_probe.py` |
+| `probe.py` | Runs `models/DiTs/gaussian_probe.py` with a V-JEPA config | `gaussian_probe.py` |
 
 ## Setup
 
@@ -90,7 +90,7 @@ score and surprise, `surprise = logit(impossible) - logit(possible)`) and
 `probe_surprise*.csv` (paired accuracy: surprise(impossible) > surprise(possible)
 within each `pair_by` group). If most groups are skipped for lacking a label,
 rerun with `pair_by="scene"`, or use
-`python ../cvx/surprise.py probes/probe_scores.csv --pair_by scene`.
+`python ../DiTs/surprise.py probes/probe_scores.csv --pair_by scene`.
 
 ## Usage
 

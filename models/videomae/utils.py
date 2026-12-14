@@ -10,8 +10,8 @@ K710-fine-tuned ViT-g). It is not in transformers, so it is built from the
 vendored videomaev2_vit.py and loaded from the released .pth, as in
 VideoREPA's lora_trainer.py (VisionTransformer.from_pretrained).
 
-Mirrors models/cvx/utils.py. LOGGER and get_device keep the same names so
-probe.py can reuse models/cvx/gaussian_probe.py, whose `from utils import
+Mirrors models/DiTs/utils.py. LOGGER and get_device keep the same names so
+probe.py can reuse models/DiTs/gaussian_probe.py, whose `from utils import
 LOGGER, get_device` resolves to this module when run from this directory.
 """
 

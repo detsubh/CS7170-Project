@@ -7,15 +7,15 @@ The input video is encoded with the CogVideoX VAE, noised to a chosen
 diffusion timestep, and passed once through the Transformer. Outputs of the
 selected Transformer blocks are recorded.
 
-Model settings and the input video path (pipeline.input.video_path) are read
-from inference_args.yaml by default. Activation settings (features_dir,
+Model settings and the input video path (inference.video_path) are read
+from the inference section of args.yaml by default. Activation settings (features_dir,
 layers, timestep, prompt, seed) are read from act_args.yaml by default.
 
 Example:
 
     python get_activations.py
     python get_activations.py --video_path ./clip.mp4
-    python get_activations.py --config inference_args.yaml --act_config act_args.yaml
+    python get_activations.py --config args.yaml --act_config act_args.yaml
 
 From Python:
 
@@ -443,7 +443,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--video_path",
         type=str,
         default=None,
-        help="Input video. Overrides pipeline.input.video_path in --config.",
+        help="Input video. Overrides inference.video_path in --config.",
     )
 
     return parser
@@ -462,7 +462,7 @@ def main():
 
     if not video_path:
         raise ValueError(
-            "No input video. Set pipeline.input.video_path in "
+            "No input video. Set inference.video_path in "
             f"{args.config} or pass --video_path."
         )
 

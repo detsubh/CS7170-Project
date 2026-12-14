@@ -4,7 +4,7 @@
 Video loading and preprocessing for the VideoMAEv2 encoder.
 
 Raw videos are handled as (batch, frames, 3, H, W) tensors, as in
-models/cvx/video_processing.py, and decoded the same way (diffusers'
+models/DiTs/video_processing.py, and decoded the same way (diffusers'
 load_video with uniform frame sampling). With the default num_frames 49 the
 sampled frames are exactly the ones CogVideoX sees. Following VideoREPA's
 teacher preprocessing, the first frame can be dropped (49 -> 48) and frames
@@ -41,7 +41,7 @@ def load_video_tensor(
 
     If num_frames is set, num_frames frames are sampled uniformly across the
     whole video, always including the first and last frames. Same sampling
-    as models/cvx/video_processing.py.
+    as models/DiTs/video_processing.py.
     """
     from diffusers.utils import load_video
 

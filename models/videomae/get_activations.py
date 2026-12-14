@@ -67,7 +67,7 @@ class _StopForward(Exception):
 class ActivationRecorder:
     """
     Records outputs of selected blocks for one forward pass. Same as
-    models/cvx/get_activations.py, but takes the block list instead of
+    models/DiTs/get_activations.py, but takes the block list instead of
     looking up transformer_blocks.
 
     Activations are moved to CPU immediately. After the deepest selected

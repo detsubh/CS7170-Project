@@ -78,6 +78,7 @@ from diffusion import (
     predict_noise,
 )
 from utils import (
+    DEFAULT_CONFIG_PATH,
     LOGGER,
     load_config_pipeline,
     load_inference_config,
@@ -467,7 +468,7 @@ def check_guidance(config: Dict[str, Any], inference_config):
 
 def run_true_trajectory(config: Dict[str, Any]):
     video_paths, captions = config["video_paths"], config["captions"]
-    inference_config = load_inference_config(config["inference_config"])
+    inference_config = load_inference_config(DEFAULT_CONFIG_PATH)
     check_guidance(config, inference_config)
 
     save_dir = Path(config["true_trajectory_save_path"])
@@ -564,7 +565,7 @@ def run_approx_trajectory(config: Dict[str, Any]):
     save_recon_videos = bool(config.get("save_recon_videos", True))
     save_trajectories = bool(config.get("save_approx_trajectories", False))
 
-    inference_config = load_inference_config(config["inference_config"])
+    inference_config = load_inference_config(DEFAULT_CONFIG_PATH)
     check_guidance(config, inference_config)
     fps = inference_config.fps
 
@@ -824,7 +825,7 @@ def log_summary(summary: Dict[str, List[Dict[str, Any]]], reconstruct: bool):
 
 
 def main():
-    with open("args.yaml", "r") as f:
+    with open(DEFAULT_CONFIG_PATH, "r", encoding="utf-8") as f:
         config = yaml.safe_load(f)["recon"]
 
     if len(config["captions"]) != len(config["video_paths"]):

@@ -18,7 +18,5 @@ __pycache__/
 htmlcov/
 *.ipynb
 test.py
-# *.yaml
-
 
 /notes/
