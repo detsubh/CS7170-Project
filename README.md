@@ -35,9 +35,13 @@ how much the baseline's internal representations already encode intuitive physic
 │   │   ├── args.yaml           # All settings; its inference section holds model, prompt, input/output paths, generation settings
 │   │   ├── act_args.yaml       # Layers, timestep, prompt and seed for get_activations.py
 │   │   └── requirements.txt    # Python dependencies
-│   └── video-repa/             # VideoREPA-2B (CogVideoX-2B with a fine-tuned transformer)
-│       ├── run.py              # Text-to-video inference
-│       └── inference_args.yaml # Prompt, checkpoint paths and generation settings
+│   ├── video-repa/             # VideoREPA-2B (CogVideoX-2B with a fine-tuned transformer)
+│   │   ├── run.py              # Text-to-video inference
+│   │   └── inference_args.yaml # Prompt, checkpoint paths and generation settings
+│   └── vjepa1/, videomae/,     # Frozen SSL encoders (V-JEPA 1, VideoMAEv2; vjepa2 extra):
+│       vjepa2/                 #   feature caching and linear probes
+├── scripts/
+│   └── ssl_baselines/          # SLURM pipeline for the encoder baselines on IntPhys2 and Physion++ (see its README)
 └── .gitignore
 ```
 
