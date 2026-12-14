@@ -1,11 +1,11 @@
-"""Probe-result plots/tables for CogVideoX-2b vs VideoREPA-2b, forward vs inverse noising.
+"""Probe-result figures and tables for CogVideoX-2b vs VideoREPA-2b, forward vs inverse noising.
 
-Usage: edit the `args` dict in main(), then run
-    python plots.py
+Reads probe CSVs from <root_dir>/<dataset>/ (dataset = phys2 or physion_pp); for phys2 the
+inverse-noising surprise_* files add figs 12-14 and table T6. Figures are written to
+<out_dir>/figures/.
 
-or from Python: make_probe_report(root_dir, cog_fw, cog_inv, repa_fw, repa_inv, dataset="phys2", ...)
-CSVs are read from <root_dir>/<dataset>/ (dataset = phys2 or physion_pp). For phys2, the inverse-noising
-relative-surprise files (surprise_* arguments) add figs 12-14 and table T6.
+    python plots.py        # set the `args` dict in main() first
+    # or: make_probe_report(root_dir, cog_fw, cog_inv, repa_fw, repa_inv, dataset="phys2", ...)
 """
 import os
 

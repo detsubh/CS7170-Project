@@ -2,48 +2,29 @@
 # =============================================================================
 # Submit scripts/ssl_baselines/run_ssl_baselines.sbatch as a test or a full run.
 #
-# Run from the project root (~/CS7170-Project) on a login node:
-#     scripts/ssl_baselines/submit_ssl.sh test              # one video per model, 15 min     (do this first)
-#     scripts/ssl_baselines/submit_ssl.sh debug             # Debug split end to end, 30 min  (60 videos)
-#     scripts/ssl_baselines/submit_ssl.sh full              # Main split: cache + probes, 2 h
-#     scripts/ssl_baselines/submit_ssl.sh probe             # probes only, on existing Main caches, 15 min
-#     scripts/ssl_baselines/submit_ssl.sh cache             # caching only, 15-min jobs (use with CHUNKS)
+# Run from the project root on a login node:
+#     scripts/ssl_baselines/submit_ssl.sh test    # one video per model, 15 min
+#     scripts/ssl_baselines/submit_ssl.sh debug   # Debug split end to end, 30 min
+#     scripts/ssl_baselines/submit_ssl.sh full    # Main split: cache + probes, 2 h
+#     scripts/ssl_baselines/submit_ssl.sh probe   # probes only, on existing caches
+#     scripts/ssl_baselines/submit_ssl.sh cache   # caching only, 15-min jobs
+#     scripts/ssl_baselines/submit_ssl.sh status  # progress
 #
-# Many short jobs instead of one long one (they get off the queue faster):
-#     CHUNKS=8 scripts/ssl_baselines/submit_ssl.sh full     # per model: 8 chained 15-min caching jobs,
-#                                           # then a mean-probe and a chunks-probe job
-# Limited number of submissions? Cache in a few rounds, then probe once:
-#     CHUNKS=2 scripts/ssl_baselines/submit_ssl.sh cache    # repeat until both caches are complete
-#     scripts/ssl_baselines/submit_ssl.sh probe             # then the probes, once
-# Every submission waits for your queued/running ssl-intphys jobs of the same model,
-# so rounds never overlap. Check progress with: scripts/ssl_baselines/submit_ssl.sh status
-#
-# Optional second argument picks the model (default: both):
-#     scripts/ssl_baselines/submit_ssl.sh test vjepa1
-#     scripts/ssl_baselines/submit_ssl.sh full videomae
-# Anything after that is passed straight to sbatch, e.g. a longer limit on gpu only:
-#     scripts/ssl_baselines/submit_ssl.sh full both --partition=gpu --time=04:00:00
-#
-# DRY_RUN=1 scripts/ssl_baselines/submit_ssl.sh full   prints the sbatch commands without submitting.
+# Optional 2nd argument: model (vjepa1 | videomae; default both). Further
+# arguments go to sbatch (e.g. --partition=gpu --time=04:00:00).
+# CHUNKS=N (debug/full/cache): per model, N chained caching jobs (CHUNK_TIME,
+# default 00:15:00), each resuming the previous, then probe jobs (PROBE_TIME,
+# default 00:15:00). DRY_RUN=1 prints the sbatch commands without submitting.
+# Cancel with: scancel -u $USER --name=ssl-intphys
 # =============================================================================
 #
-# Chunked runs (CHUNKS=N, for debug or full):
-#   - The caching jobs of one model run strictly one after another
-#     (--dependency=afterany): each resumes where the previous one stopped, whether
-#     it finished or hit its time limit. They must not run at the same time, because
-#     each job starts by deleting unfinished .tmp files in the cache folder.
-#   - The two models have separate chains, so they progress independently
-#     (2 of your 4 GPUs at a time).
-#   - Once a model's cache is complete, its remaining caching jobs find nothing to
-#     encode and finish in a minute or two, so a generous N costs little.
-#   - The probe jobs run after the last caching job. If the cache is still incomplete
-#     by then, they stop with "no complete cache": submit more chunks
-#     (CHUNKS=4 scripts/ssl_baselines/submit_ssl.sh full ...), then `scripts/ssl_baselines/submit_ssl.sh probe`.
-#   - CHUNK_TIME (default 00:15:00) and PROBE_TIME (default 00:15:00) set the limits.
-#   - Cancel a whole chain with: scancel -u $USER --name=ssl-intphys
+# Chunked runs: the caching jobs of one model run strictly one after another
+# (--dependency=afterany), because each job starts by deleting unfinished .tmp
+# files in the cache folder. The probe jobs run after the last caching job and
+# stop with "no complete cache" if the cache is still incomplete.
 #
-# Before submitting, it checks that the data, checkpoints and jepa repo exist (using
-# the paths in the sbatch's "EDIT THESE" block), so a missing file fails here
+# Before submitting, it checks that the data, checkpoints and jepa repo exist
+# (paths from the sbatch's "EDIT THESE" block), so a missing file fails here
 # instead of after waiting in the queue.
 # =============================================================================
 set -euo pipefail

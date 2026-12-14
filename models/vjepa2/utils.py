@@ -4,9 +4,7 @@
 Shared helpers for the V-JEPA 2 scripts: logging, YAML config loading,
 device and dtype selection, and model loading.
 
-Mirrors models/DiTs/utils.py. LOGGER and get_device keep the same names so
-probe.py can reuse models/DiTs/gaussian_probe.py, whose `from utils import
-LOGGER, get_device` resolves to this module when run from this directory.
+The encoder is loaded from a Hugging Face V-JEPA 2 checkpoint (model_path).
 """
 
 import logging
@@ -27,10 +25,9 @@ LOGGER = logging.getLogger("vjepa2")
 
 DEFAULT_CONFIG_PATH = Path(__file__).with_name("model_args.yaml")
 
-# resize: squash the full frame to resolution x resolution (like the cvx
-# scripts, which resize to 720 x 480 without cropping).
+# resize: squash the full frame to resolution x resolution.
 # processor: the checkpoint's released video processor (resize the short
-# side, then center crop), which can cut off the frame edges.
+# side, then center crop).
 RESIZE_MODES = ("resize", "processor")
 
 

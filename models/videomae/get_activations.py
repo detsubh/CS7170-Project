@@ -1,26 +1,13 @@
 #!/usr/bin/env python3
 
 """
-VideoMAEv2 encoder activations for a given input video.
+Record VideoMAEv2 encoder activations for one video.
 
-The video is sampled to num_frames, optionally stripped of its first frame,
-resized and normalized as VideoREPA does for its teacher, and passed once
-through the encoder with every token visible. Outputs of the selected
-encoder blocks are recorded; the forward pass stops after the deepest one.
-Unlike the CogVideoX version there is no VAE, noise, timestep, or prompt.
+The preprocessed video goes once through the encoder; outputs of the selected
+blocks are recorded and the forward pass stops after the deepest one. Saves
+one layer_XX.pt per block (features_dir). Settings come from model_args.yaml.
 
-Model settings, the input video path (input.video_path), and the
-activation settings (features_dir, layers) are read from model_args.yaml.
-
-    python get_activations.py
-    python get_activations.py --video_path ./clip.mp4
-
-From Python:
-
-    from get_activations import collect_activations
-
-    result = collect_activations(model, pixel_values, layer_indices=[4, 11])
-    result.activations[11]  # (batch, tokens, hidden_size)
+    python get_activations.py [--video_path ./clip.mp4]
 """
 
 import argparse
@@ -66,13 +53,9 @@ class _StopForward(Exception):
 
 class ActivationRecorder:
     """
-    Records outputs of selected blocks for one forward pass. Same as
-    models/DiTs/get_activations.py, but takes the block list instead of
-    looking up transformer_blocks.
-
-    Activations are moved to CPU immediately. After the deepest selected
-    block runs, _StopForward is raised so later blocks and the final layer
-    norm are skipped. Use as a context manager:
+    Records outputs of selected blocks for one forward pass, moved to CPU.
+    Stops the forward pass after the deepest selected block. Use as a
+    context manager:
 
         with ActivationRecorder(blocks, [4, 7]) as recorder:
             model(pixel_values=x)

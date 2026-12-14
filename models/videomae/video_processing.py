@@ -3,14 +3,9 @@
 """
 Video loading and preprocessing for the VideoMAEv2 encoder.
 
-Raw videos are handled as (batch, frames, 3, H, W) tensors, as in
-models/DiTs/video_processing.py, and decoded the same way (diffusers'
-load_video with uniform frame sampling). With the default num_frames 49 the
-sampled frames are exactly the ones CogVideoX sees. Following VideoREPA's
-teacher preprocessing, the first frame can be dropped (49 -> 48) and frames
-are resized bicubically and ImageNet-normalized. preprocess_video returns
-(batch, frames, 3, height, width); the encoder takes (batch, 3, frames,
-height, width), so get_activations.collect_activations permutes.
+Frames are sampled uniformly, optionally minus the first, resized bicubically,
+and ImageNet-normalized. Videos are (batch, frames, 3, H, W) tensors; the
+encoder expects (batch, 3, frames, H, W), which collect_activations permutes.
 """
 
 from typing import Optional
@@ -26,8 +21,7 @@ from utils import LOGGER
 TUBELET_SIZE = 2
 PATCH_SIZE = 16
 
-# Normalization VideoREPA applies before its VideoMAEv2 teacher (and the
-# VideoMAEv2 training transforms).
+# ImageNet normalization.
 IMAGENET_MEAN = (0.485, 0.456, 0.406)
 IMAGENET_STD = (0.229, 0.224, 0.225)
 
@@ -40,8 +34,7 @@ def load_video_tensor(
     Read a video file into a uint8 tensor of shape (1, frames, 3, H, W).
 
     If num_frames is set, num_frames frames are sampled uniformly across the
-    whole video, always including the first and last frames. Same sampling
-    as models/DiTs/video_processing.py.
+    whole video, always including the first and last frames.
     """
     from diffusers.utils import load_video
 
@@ -119,8 +112,7 @@ def preprocess_video(
         resize_mode: "resize" squashes the full frame to height x width;
             "center_crop" scales the frame to cover height x width and
             center crops.
-        drop_first_frame: Remove the first frame, as VideoREPA does before
-            its teacher (49 CogVideoX frames -> 48).
+        drop_first_frame: Remove the first frame.
 
     Returns:
         float32 tensor of shape (batch, frames', 3, height, width),

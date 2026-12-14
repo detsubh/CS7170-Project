@@ -1,68 +1,47 @@
 #!/usr/bin/env python3
 
 """
-Same-seed vs cross-seed linear probing of forward-noised IntPhys2 activations.
+Same-seed vs cross-seed linear probing of forward-noised IntPhys2 activations:
+does a probe trained on one noise draw still work on another? Settings:
+seed_probe section of args.yaml (dataset fixed to phys2, noising to fw_noised).
 
-cache_data.py (fw_noised with a list of gaussian_seed values) writes one
-cache per noise seed, <train_root>/seed<s>/<model>_fw_noised/Main, each in
-the single-seed format (its cache_config.json records its gaussian_seed).
-This script asks whether a probe trained on the activations of one noise
-draw still works on another. Two experiments, both with cv_folds-fold
-(default 4) cross-validation grouped by scene:
+Caches come from cache_data.py (fw_noised, list of gaussian_seed values):
+<train_root>/seed<s>/<model>_fw_noised/Main for every seed<s> folder (or only
+seed_probe.data.seeds); all must share settings apart from gaussian_seed.
+Both experiments use cv_folds-fold (default 4) cross-validation by scene:
 
-    same_seed   train and test on seed s (every seed s)
-    cross_seed  train on seed i, test on seed j != i (every ordered pair)
+    same_seed   train and test on seed s
+    cross_seed  train on seed i, test on seed j != i
 
-The dataset is fixed to IntPhys2 (phys2) and the noising to forward
-(fw_noised); seed_probe has no dataset or mode keys. The seeds are every
-seed<s> folder under train_root, or only those in seed_probe.data.seeds.
-All seed caches must have the same settings apart from gaussian_seed.
+Folds are computed once (data.kfold_by_scene, cv_seed) on a video table shared
+by all seeds. For each probe (noise level, layer, pooling, as in probe.py) and
+fold, one probe is trained per seed i (early-stopped as in probe.py) and
+scored on the held-out videos of every seed j, giving an S x S matrix per
+fold. Metrics (seed_probe.metrics plus cross-entropy) are overall and per
+condition.
 
-The folds are computed once (data.kfold_by_scene with cv_seed) on one video
-table shared by every seed, so fold k holds out the same videos and scenes
-whatever the seed. For every probe (noise level, layer, pooling, as in
-probe.py) and fold, one probe is trained per seed i on seed i's training
-videos (early-stopped on seed i's validation split, as probe.py) and scored
-on the held-out videos of every seed j: an S x S matrix per fold for the
-cost of S trainings. The diagonal is same_seed, the rest cross_seed.
-Metrics (seed_probe.metrics, plus the cross-entropy) are computed overall and
-per IntPhys2 condition.
+Aggregation:
+    pair      per (train_seed, test_seed): mean over folds, with std over
+              folds (*_fold_std)
+    summary   per experiment: mean over its pairs (same_seed: S diagonal;
+              cross_seed: S (S - 1) others), with std over pairs
+              (*_seed_std) and mean fold std (*_fold_std). Cross-seed rows
+              also carry gap_<metric> = same_seed - cross_seed.
 
-Aggregation (averages):
-    pair      each (train_seed, test_seed): mean over the folds, with the
-              population std over the folds (*_fold_std)
-    summary   each experiment: mean of its pairs' fold means (same_seed: the
-              S diagonal pairs; cross_seed: the S (S - 1) others), with the
-              population std over those pairs (*_seed_std) and the mean of
-              their fold stds (*_fold_std). Cross-seed rows also carry
-              gap_<metric> = same_seed - cross_seed.
-
-Results, in seed_probe.data.result_output_root:
-    seed_probe_folds_<model>.csv     one row per (probe, fold, train_seed,
-                                     test_seed); written as each probe
-                                     finishes, so an interrupted run resumes
-                                     (overwrite False skips probes already
-                                     in it; it must use the same seeds,
-                                     cv_folds, cv_seed, and early stopping)
-    seed_probe_pairs_<model>.csv     one row per (probe, train_seed, test_seed)
-    seed_probe_summary_<model>.csv   one row per (probe, experiment)
-    tables/                          CSV + Markdown:
-        T1_same_vs_cross             every probe and metric: same, cross, gap
-        T2_conditions_<metric>       per condition, the best probe
-        T3_seed_matrix_<model>_<metric>  train x test seed matrix, best probe
-    figures/                         per metric:
-        fig1_same_vs_cross_<metric>  same vs cross bars per probe
-        fig2_seed_matrix_<metric>    train x test seed heatmap, best probe
-        fig3_vs_layer_<metric>       same vs cross over layers (> 1 layer)
-        fig3_vs_noise_<metric>       same vs cross over timesteps (> 1 level)
-        fig4_conditions_<metric>     same vs cross per condition, best probe
-        fig5_per_seed_<metric>       per train seed: same vs mean cross
-The best probe of a model has the highest same_seed test AUROC (the first
-of seed_probe.metrics if auroc is not listed). The pairs and summary files,
-tables, and figures are rebuilt from the folds files on every run, so
-running again after training only redraws them.
-
-Settings are in the seed_probe section of args.yaml.
+Results in seed_probe.data.result_output_root:
+    seed_probe_folds_<model>.csv    per (probe, fold, train_seed, test_seed);
+                                    written per probe, so a run resumes
+                                    (overwrite False; same seeds, cv_folds,
+                                    cv_seed, early stopping)
+    seed_probe_pairs_<model>.csv    per (probe, train_seed, test_seed)
+    seed_probe_summary_<model>.csv  per (probe, experiment)
+    tables/   T1_same_vs_cross, T2_conditions_<metric>,
+              T3_seed_matrix_<model>_<metric> (CSV + Markdown)
+    figures/  fig1_same_vs_cross, fig2_seed_matrix, fig3_vs_layer,
+              fig3_vs_noise, fig4_conditions, fig5_per_seed (each _<metric>)
+The best probe of a model has the highest same_seed test AUROC (first of
+seed_probe.metrics if auroc is absent). Pairs, summary, tables, and figures
+are rebuilt from the folds files on every run.
 
     python seed_probe.py
 """

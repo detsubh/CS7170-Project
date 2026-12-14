@@ -1,33 +1,24 @@
 #!/usr/bin/env python3
 
 """
-Paired surprise from linear-probe scores (report next step 3).
-
-The generative models are text-to-video, so they cannot predict future
-frames, and a prediction-error surprise is unavailable. Following Esmati et
-al., the surprise of a video is read off the possible-vs-impossible probe:
+Paired surprise from linear-probe scores. The generative models cannot predict
+future frames, so a video's surprise is read off the possible-vs-impossible
+probe (following Esmati et al.):
 
     surprise = logit(impossible) - logit(possible) = -score
 
-where score = logits[:, 1] - logits[:, 0] is the margin gaussian_probe.py
-already uses for ROC AUC. The same definition applies to every model
-(CogVideoX, VideoREPA, VideoMAEv2, V-JEPA), so the comparison is fair.
+where score = logits[:, 1] - logits[:, 0] is the margin gaussian_probe.py uses
+for ROC AUC.
 
-IntPhys 2 is a violation-of-expectation benchmark: impossible videos come
-with matched possible ones. Within each matched group (pair_by, default
-SceneIndex), every (impossible, possible) pair is compared:
+Within each matched group (pair_by, default SceneIndex), every (impossible,
+possible) pair is compared; a pair is correct when surprise(impossible) >
+surprise(possible) (ties 0.5). pair_accuracy averages over all pairs;
+group_accuracy compares each group's mean surprise of impossible vs possible
+videos. Groups lacking either label are skipped and counted; if most are
+skipped, try pair_by="scene" (pools the 0, 0_1, 0_2 regenerations).
 
-    pair correct  <=>  surprise(impossible) > surprise(possible)   (ties 0.5)
-
-pair_accuracy averages over all pairs; group_accuracy compares each group's
-mean surprise of its impossible vs its possible videos (the "relative"
-IntPhys-style score). Groups without both labels are skipped and counted. If
-most groups are skipped, pair_by is too fine; try pair_by="scene" (the base
-scene, which pools the 0, 0_1, 0_2 regenerations).
-
-gaussian_probe.evaluate writes probe_scores.csv (one row per test video per
-probe) and calls paired_surprise to write probe_surprise.csv. To recompute
-with another grouping without re-running eval:
+gaussian_probe.evaluate writes probe_scores.csv and calls paired_surprise to
+write probe_surprise.csv. To regroup without re-running eval:
 
     python surprise.py probes/probe_scores.csv --pair_by scene
 """

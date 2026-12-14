@@ -2,18 +2,12 @@
 
 """
 Train and evaluate possible-vs-impossible linear probes on the V-JEPA 2
-cache written by cache_features.py.
+cache written by cache_features.py (one probe per layer).
 
-This reuses models/DiTs/gaussian_probe.py unchanged and only supplies a
-V-JEPA 2 config: the cache has a single placeholder timestep and seed (0),
-so there is one probe per layer, and the cross-seed results and
-seed_cosine_similarity.csv are trivial.
+Set mode="train" in main(), then rerun with mode="eval". The scene split
+depends only on the metadata and split_seed.
 
-Keep train_subset_fraction and split_seed equal to the CogVideoX probe
-config: the split depends only on the metadata and split_seed, so all
-models are then trained and tested on the same scenes.
-
-    python probe.py   # mode="train", then rerun with mode="eval"
+    python probe.py
 """
 
 import sys
@@ -21,9 +15,8 @@ from pathlib import Path
 
 from cache_features import NO_SEED, NO_TIMESTEP
 
-# gaussian_probe.py's `from utils import LOGGER, get_device` resolves to this
-# directory's utils.py (it comes first on sys.path), so cvx's diffusers-based
-# utils is never imported.
+# gaussian_probe.py's `from utils import ...` resolves to this directory's
+# utils.py, which comes first on sys.path.
 sys.path.append(str(Path(__file__).resolve().parents[1] / "DiTs"))
 
 import gaussian_probe  # noqa: E402
@@ -53,7 +46,6 @@ def main():
         # cache_root of cache_features.py, holding <split>/.
         cached_data_root=r"/scratch/de.t/7170/cached_data_vjepa2/",
         split="Main",
-        # Same as the CogVideoX probes, so the scene split matches.
         train_subset_fraction=0.7,
         split_seed=42,
         # Subset of the cached layers.

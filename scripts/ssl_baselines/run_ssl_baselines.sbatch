@@ -1,40 +1,20 @@
 #!/bin/bash
 # =============================================================================
-# V-JEPA 1 and VideoMAEv2 on IntPhys2: cache features, then train + eval probes
-# (scripts/ssl_baselines/README.md)
+# SSL encoder baselines (V-JEPA 1, VideoMAEv2): cache features, then train + eval
+# linear probes. Array task 0 = vjepa1, task 1 = videomae. Usually submitted via
+# scripts/ssl_baselines/submit_ssl.sh from the project root.
 #
-# Submit with scripts/ssl_baselines/submit_ssl.sh from the project root; it picks the time limit,
-# stages, model and GPU nodes for you:
-#     scripts/ssl_baselines/submit_ssl.sh test      # one video per model, 15 min (do this first)
-#     scripts/ssl_baselines/submit_ssl.sh debug     # Debug split end to end, 30 min
-#     scripts/ssl_baselines/submit_ssl.sh full      # Main split: cache + probes, 2 h
-#     scripts/ssl_baselines/submit_ssl.sh probe     # probes only, on existing caches, 30 min
+# Stages (STAGES, default "smoke", so a bare sbatch never starts a full run):
+#   smoke  get_activations.py on one video (SMOKE_VIDEO, default first in metadata.csv)
+#   cache  cache_features.py over the split; resumes, so a timed-out job can be resubmitted
+#   probe  probe.py train + eval, once per pooling variant in POOLINGS
 #
-# Submitted directly with plain `sbatch scripts/ssl_baselines/run_ssl_baselines.sbatch`, it runs the
-# 15-minute test (STAGES=smoke), so a forgotten argument never starts a full run.
-# For a direct full run: STAGES="cache probe" sbatch --time=02:00:00 --exclude=... scripts/ssl_baselines/run_ssl_baselines.sbatch
-# The cu128 torch wheel has no V100 (CC 7.0) support and T4s lack bf16, so V100/T4
-# nodes are excluded (submit_ssl.sh does this) and the job refuses to run on them.
-#
-# Array task 0 = vjepa1, task 1 = videomae, running in parallel.
-#
-# Stages (STAGES, default "smoke"):
-#   smoke  get_activations.py on one IntPhys2 video (SMOKE_VIDEO, default: the first
-#          video in metadata.csv). Checks checkpoint loading, GPU/dtype and decoding.
-#   cache  cache_features.py over the whole split. Resumes where an earlier job stopped,
-#          so a timed-out job can just be resubmitted.
-#   probe  probe.py train, then eval, once per pooling variant in POOLINGS.
-#
-# The repo's scripts are not edited. Paths and the probe mode/pooling are passed by a
-# small Python driver that overrides the config dicts in main(), and model_args.yaml
-# is copied to a per-job file with the checkpoint paths filled in.
-#
-# Outputs: ${OUT_BASE}/cache_<model>/<split>/       (data.py format)
-#          ${OUT_BASE}/probes_<model>/              (probe_eval*.csv, probe_scores*.csv, ...)
+# Outputs: ${OUT_BASE}/cache_<model>/<split>/   (data.py format)
+#          ${OUT_BASE}/probes_<model>/          (probe_eval*.csv, probe_scores*.csv, ...)
 #          ${OUT_BASE}/smoke_<model>/layer_XX.pt
 # Logs:    slurm/logs/
 #
-# Before the first submit, edit the "EDIT THESE" block below.
+# Edit the "EDIT THESE" block below before the first submit.
 # =============================================================================
 #SBATCH --job-name=ssl-intphys
 #SBATCH --array=0-1
@@ -51,7 +31,7 @@ set -euo pipefail
 
 # ----------------------------- EDIT THESE ------------------------------------
 # Python with torch, torchvision, diffusers, imageio, imageio-ffmpeg, numpy,
-# pandas, pyyaml, tqdm installed (scripts/ssl_baselines/README.md, step 1).
+# pandas, pyyaml, tqdm installed.
 module load miniconda3/25.9.1          # the Python the venv was built from (pyvenv.cfg "home")
 source ${HOME}/venvs/cs7170/bin/activate
 # conda activate cs7170
@@ -63,7 +43,7 @@ JEPA_REPO="${JEPA_REPO:-${CKPT_DIR}/jepa}"                # clone of facebookres
 VJEPA_CKPT="${VJEPA_CKPT:-${CKPT_DIR}/vitl16.pth.tar}"
 VIDEOMAE_CKPT="${VIDEOMAE_CKPT:-${CKPT_DIR}/vit_b_k710_dl_from_giant.pth}"
 
-SPLIT="${SPLIT:-Main}"                   # Main or Debug (Debug is a quick end-to-end test); PhysionPP with DATA_ROOT=.../PhysionPP_ip2 (README step 5)
+SPLIT="${SPLIT:-Main}"                   # Main or Debug (Debug is a quick end-to-end test); PhysionPP with DATA_ROOT=.../PhysionPP_ip2
 STAGES="${STAGES:-smoke}"                # any of: smoke cache probe (submit_ssl.sh sets this)
 POOLINGS="${POOLINGS:-mean chunks}"      # probe feature_pooling variants to run
 PAIR_BY="${PAIR_BY:-SceneIndex}"         # SceneIndex or scene (if eval skips most pairs)

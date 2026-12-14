@@ -1,127 +1,24 @@
-# CS7170 project: Effectiveness of World models in improving physics in video generative models
+# Effectiveness of Representation Alignment for Improving Physics in Video Generative Models
 
-This repository contains the code for a CS7170 course project that studies whether
-world-model-style representations improve the physical plausibility of videos produced
-by text-to-video diffusion models. It works with a baseline video generator
-(CogVideoX-2B) and a physics-aware fine-tune of the same model (VideoREPA-2B), and asks
-how much the baseline's internal representations already encode intuitive physics:
+Code for a CS7170 course project. It asks how much intuitive physics is already
+encoded in the internal representations of a text-to-video diffusion transformer, and
+whether representation alignment (VideoREPA) improves it.
 
-- **Generation:** text-to-video inference for both models with matching settings.
-- **Activation extraction:** encode a real video with the CogVideoX VAE, noise it to a
-  diffusion timestep, and record the outputs of selected Transformer blocks.
-- **Physics probing:** cache latents and activations for the
-  [IntPhys2](https://github.com/facebookresearch/IntPhys2) benchmark and train linear
-  probes that classify videos as physically possible or impossible.
-- **Noising analysis:** compare DDIM inversion with Gaussian noising at a matched
-  signal-to-noise ratio, by reconstruction quality and by how similar the resulting
-  activations are.
+Linear probes are trained on frozen activations to classify videos as physically
+possible or impossible, on [IntPhys2](https://github.com/facebookresearch/IntPhys2)
+(`Main` split, scene-grouped cross-validation) and Physion++ (readout set for training,
+official test set for testing). Four feature extractors are compared:
 
-## Repository layout
+| Model | Folder | Features |
+| --- | --- | --- |
+| CogVideoX-2B, VideoREPA-2B | `models/DiTs` | Transformer blocks on VAE latents, forward-noised (Gaussian) or DDIM-inverted, at several noise levels |
+| V-JEPA 1 (ViT-L/16) | `models/vjepa1` | Frozen encoder blocks on clean video |
+| V-JEPA 2 | `models/vjepa2` | Frozen encoder blocks on clean video |
+| VideoMAEv2 (ViT-B, VideoREPA's teacher) | `models/videomae` | Frozen encoder blocks on clean video |
 
-```
-.
-├── data.py                     # IntPhys2 cache format and PyTorch dataset for the probes
-├── models/
-│   ├── DiTs/                   # CogVideoX-2B and VideoREPA-2B
-│   │   ├── inference.py        # Text-to-video inference
-│   │   ├── get_activations.py  # Transformer activations for one input video
-│   │   ├── read_activation.py  # Example for loading a saved activation file
-│   │   ├── cache_data.py       # Cache IntPhys2 latents/activations (forward or inverse noising)
-│   │   ├── gaussian_probe.py   # Train / evaluate possible-vs-impossible linear probes
-│   │   ├── recon.py            # DDIM inversion vs SNR-matched Gaussian noising experiment
-│   │   ├── diffusion.py        # VAE encode/decode, noising, DDIM inversion and denoising
-│   │   ├── video_processing.py # Video loading and VAE preprocessing
-│   │   ├── utils.py            # Config loading, device/dtype selection, pipeline loading
-│   │   ├── args.yaml           # All settings; its inference section holds model, prompt, input/output paths, generation settings
-│   │   └── act_args.yaml       # Layers, timestep, prompt and seed for get_activations.py
-│   ├── video-repa/             # VideoREPA-2B (CogVideoX-2B with a fine-tuned transformer)
-│   │   ├── run.py              # Text-to-video inference
-│   │   └── inference_args.yaml # Prompt, checkpoint paths and generation settings
-│   └── vjepa1/, videomae/,     # Frozen SSL encoders (V-JEPA 1, VideoMAEv2; vjepa2 extra):
-│       vjepa2/                 #   feature caching and linear probes
-├── scripts/
-│   └── ssl_baselines/          # SLURM pipeline for the encoder baselines on IntPhys2 and Physion++ (see its README)
-├── requirements.txt            # Python dependencies
-└── .gitignore
-```
-
-## Components
-
-### Shared modules (`models/DiTs`)
-
-- **`utils.py`** reads the `inference` section of `args.yaml`, picks the device and dtype (falling back to
-  float32 on CPU), and loads `CogVideoXPipeline` from Hugging Face (`THUDM/CogVideoX-2b`
-  by default) or a local directory, with VAE slicing/tiling and optional sequential CPU
-  offloading.
-- **`video_processing.py`** reads a video, samples a fixed number of frames uniformly,
-  and resizes and normalises it into the `(batch, 3, frames, H, W)` layout in `[-1, 1]`
-  that the CogVideoX VAE expects. Its `make_video_frame_grid(video_paths, fps)` helper
-  returns a labeled PIL image containing frames sampled at the requested rate.
-- **`diffusion.py`** wraps the pipeline's own VAE, scheduler and text encoder: VAE
-  encoding/decoding, Gaussian forward noising, DDIM inversion and DDIM denoising on a
-  shared timestep grid, text and rotary-embedding inputs for the Transformer, and
-  noise-level statistics (SNR, effective SNR, finding the timestep that matches a given SNR).
-
-### Generation
-
-- **`models/DiTs/inference.py`** generates a video from the prompt in the
-  `inference` section of `args.yaml` and saves it as an MP4.
-- **`models/video-repa/run.py`** loads the fine-tuned VideoREPA-2B transformer
-  ([`aHapBean/VideoREPA`](https://huggingface.co/aHapBean/VideoREPA), subfolder
-  `VideoREPA_2B/transformer`) and combines it with the VAE, T5 text encoder, tokenizer and
-  scheduler from the base CogVideoX-2B model. Sampling follows VideoREPA's released
-  inference: the DPM scheduler with trailing timestep spacing, dynamic classifier-free
-  guidance and a CPU-seeded generator. The alignment projector weights that are used only
-  for VideoREPA's training loss are dropped at load time.
-
-### Activation extraction
-
-- **`get_activations.py`** VAE-encodes an input video, noises it to the timestep in
-  `act_args.yaml` (default 500), runs a single Transformer forward pass, and saves the
-  outputs of the selected blocks (default `0, 5, 10, 15, 20, 25, 29` of the 30) to
-  `features/layer_XX.pt`. Each file also stores the timestep, prompt, video path and the
-  `(frames, rows, cols)` token grid. Its `collect_activations` function can also be
-  called from Python.
-- **`read_activation.py`** loads one saved file and reshapes the token sequence back into
-  that grid.
-
-### Physics probing on IntPhys2
-
-1. **`cache_data.py`** caches features for an IntPhys2 split (`Main` or `Debug`). The
-   mode is set in the `cache_data` section of `args.yaml`:
-   - **`fw_noised`** encodes every video once with the VAE and caches the fp16 latents
-     together with the label (1 = possible, 0 = impossible), condition and scene. With
-     `store_activations`, it also noises the latents to each configured timestep with each
-     noise seed, runs the Transformer, and caches the pooled outputs of the chosen layers
-     (defaults: timesteps `300, 800`, layers `10, 18`, seeds `0–3`, mean pooling to a
-     1920-d vector).
-   - **`inv_noised`** inverts each video's latents with DDIM inversion (IFE, from
-     `recon.py`) and caches only the pooled Transformer activations at the requested
-     noise-level steps and layers, with `mean` and/or `spatial_mean` pooling. These are
-     read with `CachedNoisedActivationDataset` in `data.py`.
-
-   Interrupted runs resume where they stopped.
-2. **`data.py`** (repository root) defines that cache format and provides
-   `CachedIntPhys2Dataset`, which can select any combination of timesteps, layers and seeds,
-   plus a train/test split by scene, so that generations of the same scene never appear
-   in both sets.
-3. **`gaussian_probe.py`** in `mode="train"` fits one linear probe per
-   (timestep, layer, seed) on the train split. In `mode="eval"` it tests every probe on
-   the test split at every seed and writes `probe_eval.csv` (loss, accuracy and ROC AUC,
-   overall and per condition, summarised separately for same-seed and cross-seed pairs) and
-   `seed_cosine_similarity.csv` (how similar the activations from different noise seeds are).
-
-### DDIM inversion vs Gaussian noising (`recon.py`)
-
-For each input video and caption, `recon.py` noises the clean latents to each target
-timestep with DDIM inversion, then finds the Gaussian timestep whose SNR is closest to
-the inverted latents' effective SNR and noises the latents to it with each seed. For every
-noised latent it records Transformer activations and noise statistics. It can also denoise
-the latent back to a clean video with DDIM and measure latent MSE and PSNR, with a
-VAE-only reconstruction as the upper bound. Results go to
-`output/recon_roundtrip/metrics.csv`, along with optional MP4s of the noised and
-reconstructed videos. The CSV also includes activation similarity (L2 and cosine) between
-pairs of Gaussian seeds and between inverse-DDIM and Gaussian activations.
+Each file's docstring describes what it does; this README covers setup and the order in
+which to run things. Every experiment has two stages: **cache activations**, then **run
+the probes** on the cache.
 
 ## Setup
 
@@ -129,42 +26,185 @@ pairs of Gaussian seeds and between inverse-DDIM and Gaussian activations.
 python -m venv .venv
 # Windows: .venv\Scripts\activate    Linux/macOS: source .venv/bin/activate
 pip install -r requirements.txt
-pip install pandas tqdm   # used by the probing scripts, not yet in requirements.txt
+pip install pandas tqdm scikit-learn matplotlib openpyxl   # probing, plots, tables
 ```
 
-The same environment is used for both models. A CUDA GPU is strongly recommended;
-on CPU the scripts fall back to float32 and run extremely slowly.
-The `inference` section of `args.yaml` currently sets `local_files_only: true`, so model weights must already
-be in the Hugging Face cache or a local directory. Set it to `false` to download them on
-the first run.
+A CUDA GPU is needed in practice. All scripts are run from inside their own folder,
+since they import their sibling modules (`utils.py`, `video_processing.py`, ...).
 
-## Usage
+Paths in the YAML files and in the `config` dict of each `main()` are examples from the
+course cluster and must be edited before running. The settings live in:
 
-The generation and activation scripts read their settings from the YAML files next to
-them; pass `--config` to use a different file.
+| Where | Settings for |
+| --- | --- |
+| `models/DiTs/args.yaml` | model paths and generation (`inference`), `cache_data`, `probe`, `seed_probe`, `recon`, `preprocess_physion` |
+| `models/<encoder>/model_args.yaml` | encoder checkpoint, frames, resolution, layers |
+| `config = dict(...)` in `main()` of `models/<encoder>/cache_features.py` and `probe.py` | data and cache paths, layers, probe hyperparameters |
+
+### Models and checkpoints
+
+- **CogVideoX-2B / VideoREPA-2B:** downloaded from Hugging Face on first use
+  (`THUDM/CogVideoX-2b`, `aHapBean/VideoREPA`, subfolder `VideoREPA_2B/transformer`).
+  `args.yaml` sets `local_files_only: True`; set it to `False` for the first download.
+- **V-JEPA 2:** `facebook/vjepa2-vitl-fpc64-256` from Hugging Face (`transformers` >= 4.53).
+  Set `model.model_path` in `models/vjepa2/model_args.yaml`.
+- **V-JEPA 1:** needs the official code and weights. Set `model.jepa_repo` and
+  `model.checkpoint_path` in `models/vjepa1/model_args.yaml`. Only `src/models/` of the
+  repo is imported. Checkpoints are CC BY-NC 4.0. `arch` and `resolution` must match the
+  checkpoint (`vit_large`/224 for `vitl16`).
+  ```bash
+  git clone https://github.com/facebookresearch/jepa.git
+  wget https://dl.fbaipublicfiles.com/jepa/vitl16/vitl16.pth.tar
+  ```
+- **VideoMAEv2:** the distilled ViT-B that VideoREPA aligns to. Set
+  `model.checkpoint_path` in `models/videomae/model_args.yaml`. No other dependency is
+  needed, since the encoder is vendored in `videomaev2_vit.py`. Note that this
+  checkpoint was fine-tuned with Kinetics-710 labels, so it is not purely
+  self-supervised.
+  ```bash
+  wget https://huggingface.co/OpenGVLab/VideoMAE2/resolve/main/distill/vit_b_k710_dl_from_giant.pth
+  ```
+
+### Data
+
+- **IntPhys2** (CC BY-NC 4.0; accept the terms on Hugging Face and run `hf auth login`):
+  ```bash
+  hf download facebook/IntPhys2 --repo-type dataset --include "Main/*" --include "Debug/*" --local-dir <data_root>
+  ```
+  `Main` has 1012 labelled videos; `Debug` has 60 and is useful for a quick check.
+- **Physion++:** download `readout_data.zip` and `test_data.zip` from
+  `https://physion-v2.s3.amazonaws.com/`, unzip them, then convert them:
+  - for the CogVideoX / VideoREPA experiments, set `preprocess_physion` in `args.yaml`
+    and run `python preprocess_physion.py`;
+  - for the encoder baselines on SLURM, use `scripts/ssl_baselines/prep_physionpp.py`
+    (see below).
+
+## Stage 1: cache activations
+
+Caching runs the frozen model once per video and writes pooled activations, labels and
+metadata in the format defined in `data.py`. Interrupted runs resume where they stopped.
+Use a separate cache directory for each model.
+
+### CogVideoX-2B and VideoREPA-2B
+
+Edit the `cache_data` section of `models/DiTs/args.yaml`: `dataset` (`phys2` or
+`physion_pp`), `model` (`CogVideoX-2b` or `Video-repa-2b`), `mode`, `data_root`,
+`output_root`, noise levels and layers. Then:
 
 ```bash
 cd models/DiTs
-python inference.py --config args.yaml                        # CogVideoX-2B video
-python get_activations.py --video_path ./clip.mp4             # activations -> ./features
-python read_activation.py
-
-cd ../video-repa
-python run.py --config inference_args.yaml                    # VideoREPA-2B video
+python cache_data.py
 ```
 
-`cache_data.py` reads its settings from the `cache_data` section of `args.yaml`; the
-other experiment scripts take theirs from the `config` dictionary in their `main()`
-function. That includes dataset, cache and output paths, which currently point
-to directories on the course cluster and need to be changed before running anywhere else.
+Run it once per model and mode:
+
+- `fw_noised`: Gaussian forward noising at `noise_timesteps`. With a list of
+  `gaussian_seed` values it writes one cache per seed (needed for `seed_probe.py`).
+- `inv_noised`: DDIM inversion (IFE) at `noise_level_steps`.
+
+### Encoders (V-JEPA 1, V-JEPA 2, VideoMAEv2)
+
+Edit `data_root`, `cache_root` and `layers` in the `config` of `main()`, then:
+
+```bash
+cd models/vjepa1        # or vjepa2, videomae
+python cache_features.py
+```
+
+The encoders have no noise or timestep, so activations are stored under a placeholder
+timestep 0 and seed 0, and there is one probe per layer. Pooling is `time` (spatial
+mean per temporal token), which serves both the `mean` and `chunks` feature variants of
+the probes.
+
+To inspect one video instead of a dataset (writes `features/layer_XX.pt`):
+
+```bash
+python get_activations.py --video_path ./clip.mp4      # in any model folder
+```
+
+## Stage 2: run the probes
+
+### CogVideoX-2B and VideoREPA-2B
+
+Edit the `probe` section of `args.yaml` (cache roots, `dataset`, `model`, `mode`, output
+folder, training settings), then:
 
 ```bash
 cd models/DiTs
-python cache_data.py         # 1. cache IntPhys2 latents and activations (mode in args.yaml)
-python gaussian_probe.py     # 2. mode="train", then rerun with mode="eval"
-python recon.py              # DDIM inversion vs Gaussian noising round trip
+python probe.py          # one probe per (noise level, layer, pooling); cross-validated on IntPhys2
+python seed_probe.py     # same-seed vs cross-seed probes; needs the multi-seed fw_noised caches
+```
 
-cd ../..
-python data.py --cache_root <cache dir> --feature activations --timesteps 300 --layers 10 18
-                             # check that the cache loads
+`probe.py` writes metrics CSVs and paired-surprise CSVs to `result_output_root`.
+`seed_probe.py` also writes its figures there.
+
+### Encoders
+
+Edit `cached_data_root` and `output_dir` in the `config` of `probe.py`. Run it with
+`mode="train"`, then again with `mode="eval"`, and repeat both with
+`feature_pooling="chunks"` for the second pooling variant:
+
+```bash
+cd models/vjepa1        # or vjepa2, videomae
+python probe.py
+```
+
+These call `models/DiTs/gaussian_probe.py`. Keep `train_subset_fraction` and
+`split_seed` identical across models so that all of them are tested on the same scenes.
+Evaluation writes `probe_eval*.csv`, `probe_scores*.csv` and `probe_surprise*.csv`
+(chunked runs add a `_chunks3` suffix). Surprise is
+`logit(impossible) - logit(possible)`, and a pair is correct when the impossible
+video scores higher. To regroup the pairs without re-evaluating:
+
+```bash
+python ../DiTs/surprise.py probes/probe_scores.csv --pair_by scene
+```
+
+### SLURM pipeline for the encoder baselines
+
+`scripts/ssl_baselines/` runs the V-JEPA 1 and VideoMAEv2 caching and probing on
+IntPhys2 and Physion++ as SLURM jobs, then collects the results into Excel workbooks and
+a figure. Its steps, from the repository root:
+
+```bash
+# 1. place IntPhys2, the jepa repo and both checkpoints under /scratch/$USER/7170
+#    (or set DATA_ROOT, OUT_BASE, CKPT_DIR)
+scripts/ssl_baselines/submit_ssl.sh test      # one video per model, check first
+scripts/ssl_baselines/submit_ssl.sh full      # cache all layers, then probe
+scripts/ssl_baselines/submit_ssl.sh status
+
+# Physion++: convert, then rerun with the converted data
+python -I scripts/ssl_baselines/prep_physionpp.py
+DATA_ROOT=/scratch/$USER/7170/PhysionPP_ip2 SPLIT=PhysionPP scripts/ssl_baselines/submit_ssl.sh full
+
+# results
+python scripts/ssl_baselines/make_results_sheet.py [--dataset physionpp]
+python scripts/ssl_baselines/make_encoder_figure.py <intphys2.xlsx> <physionpp.xlsx> <out.png>
+```
+
+Options (single model, chunked jobs with `CHUNKS=N`, `DRY_RUN=1`) are described in the
+header of `submit_ssl.sh`. The probes use a 70/30 scene split (seed 42) on IntPhys2 and
+the fixed readout/test split on Physion++.
+
+## Stage 3: analysis and figures
+
+Edit the paths in the `args` dict of each script's `main()`, then run:
+
+```bash
+python plots.py     # figures and LaTeX tables from the probe CSVs
+python tsne.py      # t-SNE of possible vs impossible videos for one layer and noise level
+```
+
+## Extra: generation and noising experiments (`models/DiTs`)
+
+```bash
+python inference.py          # text-to-video from the prompt in args.yaml
+python get_activations.py --video_path ./clip.mp4
+python recon.py              # DDIM inversion trajectory accuracy and reconstruction (recon section)
+```
+
+## Check a cache
+
+```bash
+python data.py --cache_root <cache dir> --feature activations --timesteps 0 --layers 8 14
 ```

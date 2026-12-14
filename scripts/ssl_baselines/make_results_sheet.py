@@ -1,27 +1,17 @@
 #!/usr/bin/env python3
 """
-Collect the IntPhys2 probe results of the SSL baselines (VideoMAEv2, V-JEPA 1)
-into one Excel workbook to share for the report.
+Collect the probe results of the SSL baselines (VideoMAEv2, V-JEPA 1) into
+one Excel workbook.
 
-Reads, for each model, from ROOT (default /scratch/$USER/7170):
-    probes_<model>/probe_eval.csv, probe_eval_chunks3.csv        linear-probe metrics
-    probes_<model>/probe_surprise.csv, probe_surprise_chunks3.csv paired surprise
-    probes_<model>/probe_scores.csv, probe_scores_chunks3.csv     per-video scores
-    cache_<model>/Main/cache_config.json, metadata.csv            setup, split sizes
+Reads, per model, from --root (default /scratch/$USER/7170); <ds> is
+"_physionpp" for --dataset physionpp, else empty:
+    probes_<model><ds>/probe_eval[_chunks3].csv       linear-probe metrics
+    probes_<model><ds>/probe_surprise[_chunks3].csv   paired surprise
+    probes_<model><ds>/probe_scores[_chunks3].csv     per-video scores
+    cache_<model>/<Main|PhysionPP>/cache_config.json, metadata.csv
+A model whose files are missing is skipped with a warning.
 
-Run on the cluster (pip install openpyxl into the venv first, if missing):
-    ~/venvs/cs7170/bin/python scripts/ssl_baselines/make_results_sheet.py
-    ~/venvs/cs7170/bin/python scripts/ssl_baselines/make_results_sheet.py --root /scratch/$USER/7170 --out ~/ssl_probe_results.xlsx
-
-Physion++ results (probes_<model>_physionpp/, cache_<model>/PhysionPP; README step 5):
-    ~/venvs/cs7170/bin/python scripts/ssl_baselines/make_results_sheet.py --dataset physionpp
-
-Or on a laptop, after copying the probes_* folders and the cache_*/Main folders
-(only cache_config.json and metadata.csv are read) into one directory:
-    python make_results_sheet.py --root ./results
-
-A model whose files are missing is skipped with a warning, so it also works
-while one model is still running.
+    python scripts/ssl_baselines/make_results_sheet.py [--dataset intphys2|physionpp] [--root DIR] [--out FILE.xlsx]
 """
 
 import argparse

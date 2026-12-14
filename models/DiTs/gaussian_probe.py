@@ -1,45 +1,35 @@
 #!/usr/bin/env python3
 
 """
-Train and evaluate a linear probe that predicts possible (1) vs. impossible
-(0) IntPhys2 videos from cached CogVideoX activations.
+Train and evaluate linear probes that predict possible (1) vs. impossible (0)
+IntPhys2 videos from cached CogVideoX activations (cache_data.py, mode
+fw_noised; read once into memory).
 
-mode="train" fits one probe per (timestep, layer, seed) in noising_timesteps
-x layers x seeds, each independently on the mean-pooled activations of that
-seed's noise draw over the train split, and saves each one. mode="eval"
-requires every one of those probes and runs each on the test split at every
-seed. The split is by scene (data.split_by_scene), so train and test share
-no scene; it must match between train and eval.
+mode="train"  one probe per (timestep, layer, seed), each fit on that seed's
+              noise draw over the train split; each is saved.
+mode="eval"   runs every probe on the test split at every seed. The split is
+              by scene (data.split_by_scene) and must match between modes.
 
-Activations come from the cache written by cache_data.py, mode fw_noised (format in
-data.py, codebase root) and are read once into memory, so the cache files
-are not re-read every epoch.
+eval outputs (in output_dir; with feature_pooling="chunks" every name gets a
+suffix such as _chunks3):
+    probe_eval.csv              loss, accuracy, ROC AUC, overall and per
+                                condition, per (timestep, layer, train seed,
+                                test seed), plus mean/std per (timestep,
+                                layer) over same-seed and cross-seed pairs
+    seed_cosine_similarity.csv  cosine similarity of test activations
+                                between every pair of seeds (no probes)
+    probe_scores.csv            every test video's probe score and surprise
+    probe_surprise.csv          paired surprise metrics (surprise.py)
 
-eval writes probe_eval.csv: loss, accuracy, and ROC AUC, overall and per
-condition, for every (timestep, layer, train seed, test seed), then their
-mean and std per (timestep, layer) over the same-seed pairs (train seed ==
-test seed) and over the cross-seed pairs (train seed != test seed). The
-cosine similarity between the test activations of every pair of seeds,
-unrelated to the probes, goes to seed_cosine_similarity.csv. Every test
-video's probe score and surprise go to probe_scores.csv, and the paired
-(impossible vs possible) surprise metrics of surprise.py to
-probe_surprise.csv. With feature_pooling="chunks", every output file name
-gets a suffix such as _chunks3 (probe_eval_chunks3.csv, ...), so mean and
-chunk runs can share an output_dir.
+feature_pooling:
+    mean    one (dim,) vector per video (mean-pooled cache, or the average
+            of a time-pooled cache's slices).
+    chunks  time-pooled (slices, dim) cache: slices (optionally minus the
+            first, chunk_drop_first) split into num_chunks contiguous groups
+            (larger first, e.g. 8 -> 3/3/2), each averaged, then flattened
+            so one probe sees all chunks.
 
-Feature pooling (config feature_pooling, default "mean"):
-    mean    one (dim,) vector per video. Reads mean-pooled caches as is, or
-            averages the temporal slices of a time-pooled cache (identical
-            to the full token mean, as every slice has the same tokens).
-    chunks  needs a time-pooled (slices, dim) cache: the slices are split
-            into num_chunks contiguous groups (sizes differ by at most one,
-            larger first, e.g. 8 -> 3/3/2, 24 -> 8/8/8), optionally after
-            dropping the first slice (chunk_drop_first), and each group is
-            averaged. The (num_chunks, dim) result is flattened, so one
-            linear probe sees all chunks (report pooling variant 2).
-
-Settings are in the config inside main(). Probe checkpoints and both eval
-CSVs are written to output_dir.
+Settings are in the config inside main().
 
     python gaussian_probe.py
 """

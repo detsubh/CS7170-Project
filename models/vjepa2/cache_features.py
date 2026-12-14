@@ -1,23 +1,17 @@
 #!/usr/bin/env python3
 
 """
-Encode IntPhys2 videos once with the V-JEPA 2 encoder and cache the pooled
-outputs of the chosen blocks with each video's label, condition, and scene,
-for linear probing. V-JEPA 2 counterpart of models/DiTs/cache_data.py (fw_noised);
-the cache format is defined in data.py (codebase root), which reads it back.
+Cache V-JEPA 2 encoder activations for IntPhys2 videos.
 
-V-JEPA 2 has no diffusion timestep or noise seed, so every activation is
-stored on a single placeholder timestep and seed (both 0), keyed
-activation_key(0, layer, 0). That keeps the (timesteps, layers, seeds) layout
-data.py and gaussian_probe.py expect, so both run unchanged (see probe.py).
-No VAE latents are stored, so data.py's feature="latents" is unavailable.
+Each video is encoded once; the pooled outputs of the chosen blocks are saved
+per video with its label, condition, and scene, in the format of data.py
+(codebase root). Interrupted runs resume, skipping already cached videos.
 
-Raw metadata handling, the label mapping, resume, .tmp-then-rename saves,
-cache_config.json checks, and metadata.csv-written-last all match
-cache_data.py.
+The encoder has no diffusion timestep or noise seed, so every activation is
+stored under placeholder timestep 0 and seed 0, i.e. activation_key(0, layer, 0).
 
-Settings are in the config inside main(); model settings (model_path,
-num_frames, resolution, resize_mode, dtype) come from model_args.yaml.
+Settings are in the config inside main(); model settings come from
+model_args.yaml.
 
     python cache_features.py
 """
@@ -150,7 +144,7 @@ def pool_activation(
     """
     Pool (batch, tokens, dim) block outputs: mean -> (batch, dim), time ->
     (batch, frames / tubelet, dim), none -> unchanged. Tokens are ordered
-    (frames, rows, cols) as in token_grid. Same as pool_activation in cache_data.py.
+    (frames, rows, cols) as in token_grid.
     """
     if pooling == "none":
         return activation.half()
@@ -342,8 +336,7 @@ def main():
         data_root=r"/scratch/de.t/7170/phys2/",
         # Main or Debug (HeldOut has no labels).
         split="Main",
-        # Cache written to <cache_root>/<split>; data.py reads it. Keep it
-        # separate from the CogVideoX cache.
+        # Cache written to <cache_root>/<split>; data.py reads it.
         cache_root=r"/scratch/de.t/7170/cached_data_vjepa2/",
         # model_path, num_frames, resolution, resize_mode, and dtype.
         model_config=str(Path(__file__).with_name("model_args.yaml")),
@@ -353,8 +346,6 @@ def main():
         # Re-encode every video and replace cache_config.json.
         overwrite=False,
         # Encoder block indices. ViT-L has 24 (0-23), ViT-H 32, ViT-g 40.
-        # 8 and 14 sit at the same relative depth as CogVideoX's 10 and 18
-        # of 30. One pass records all of them, so a sweep is cheap.
         layers=[4, 8, 14, 20, 23],
         # mean: (hidden,), time: (frames / 2, hidden), none: (tokens, hidden).
         # gaussian_probe.py needs mean.

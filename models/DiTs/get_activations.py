@@ -1,25 +1,16 @@
 #!/usr/bin/env python3
 
 """
-CogVideoX-2B Transformer activations for a given input video.
+CogVideoX-2B Transformer activations for an input video: the video is
+VAE-encoded, noised to a diffusion timestep, passed once through the
+Transformer, and the outputs of the selected blocks are recorded.
 
-The input video is encoded with the CogVideoX VAE, noised to a chosen
-diffusion timestep, and passed once through the Transformer. Outputs of the
-selected Transformer blocks are recorded.
+Model settings and inference.video_path come from args.yaml; activation
+settings (features_dir, layers, timestep, prompt, seed) from act_args.yaml.
 
-Model settings and the input video path (inference.video_path) are read
-from the inference section of args.yaml by default. Activation settings (features_dir,
-layers, timestep, prompt, seed) are read from act_args.yaml by default.
-
-Example:
-
-    python get_activations.py
     python get_activations.py --video_path ./clip.mp4
-    python get_activations.py --config args.yaml --act_config act_args.yaml
 
 From Python:
-
-    from get_activations import collect_activations
 
     result = collect_activations(pipe, video, noise_timestep=500,
                                  layer_indices=[0, 15, 29])

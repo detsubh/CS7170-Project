@@ -4,15 +4,8 @@
 Shared helpers for the V-JEPA (v1) scripts: logging, YAML config loading,
 device and dtype selection, and model loading.
 
-Mirrors models/vjepa2/utils.py. V-JEPA 1 is not in transformers, so the
-encoder is built from the official facebookresearch/jepa code and the
-weights are loaded from its released .pth.tar checkpoints, as in the jepa
-repo's evals/video_classification_frozen/eval.py (init_model and
-load_pretrained).
-
-LOGGER and get_device keep the same names so probe.py can reuse
-models/DiTs/gaussian_probe.py, whose `from utils import LOGGER, get_device`
-resolves to this module when run from this directory.
+The encoder is built from a local clone of facebookresearch/jepa and loaded
+from its released .pth.tar checkpoints (jepa_repo, checkpoint_path).
 """
 
 import logging
@@ -34,10 +27,9 @@ LOGGER = logging.getLogger("vjepa1")
 
 DEFAULT_CONFIG_PATH = Path(__file__).with_name("model_args.yaml")
 
-# resize: squash the full frame to resolution x resolution (like the cvx
-# scripts, which resize to 720 x 480 without cropping).
+# resize: squash the full frame to resolution x resolution.
 # center_crop: the jepa eval transform (resize the short side to
-# resolution * 256 / 224, then center crop), which can cut off the frame edges.
+# resolution * 256 / 224, then center crop).
 RESIZE_MODES = ("resize", "center_crop")
 
 # Encoder constructors in src.models.vision_transformer of the jepa repo that
@@ -257,7 +249,7 @@ def load_checkpoint(checkpoint_path: str) -> Dict[str, Any]:
 def load_encoder_state_dict(config: ModelConfig) -> Dict[str, torch.Tensor]:
     """
     The encoder weights from the checkpoint, with the DDP 'module.' and
-    'backbone.' prefixes removed (same as the jepa load_pretrained).
+    'backbone.' prefixes removed.
     """
     checkpoint = load_checkpoint(config.checkpoint_path)
 
@@ -295,10 +287,8 @@ def load_model(config: ModelConfig):
 
     vision_transformer = import_vision_transformer(config.jepa_repo)
 
-    # img_size and num_frames only set the shape of the stored positional
-    # embedding; inputs of another shape are interpolated in forward. Use
-    # the checkpoint's training shape (num_frames 16) so the stored
-    # embedding loads; resolution must match the checkpoint (224 or 384).
+    # img_size and num_frames set the stored positional embedding shape, so
+    # they must match the checkpoint (num_frames 16; resolution 224 or 384).
     model = vision_transformer.__dict__[config.arch](
         img_size=config.resolution,
         patch_size=PATCH_SIZE,

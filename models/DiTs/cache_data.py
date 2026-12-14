@@ -1,90 +1,50 @@
 #!/usr/bin/env python3
 
 """
-Cache pooled Transformer activations of IntPhys2 videos for linear probing.
-Two modes, selected by mode in the cache_data section of args.yaml, which
-differ only in how each video's clean VAE latents are noised. The cache
-format is defined in data.py (codebase root), which reads it back.
+Cache pooled Transformer activations of videos for linear probing (read back
+by probe.py / gaussian_probe.py; cache format defined in data.py, codebase
+root). Settings: cache_data section of args.yaml. The two modes differ only
+in how each video's clean VAE latents are noised:
 
 fw_noised
-    Forward Gaussian noising, q(x_t | x_0): the latents are noised to every
-    noise_timesteps value t, z_t = sqrt(abar_t) z_0 + sqrt(1 - abar_t) eps,
-    and each z_t is passed once through the Transformer with label t. eps is
-    one draw per video from a generator seeded with gaussian_seed and reset
-    per video (independent of batching), shared by every timestep, as in
-    recon.py's gaussian method. One activation per (timestep, layer,
-    pooling), keyed t<t>_layer<l>_<pooling>.
-    gaussian_seed is one seed or a list of seeds. A list gives one complete
-    cache per seed, <output_root>/seed<s>/<model>_fw_noised/<split>, each in
-    the single-seed format (its cache_config.json records its
-    gaussian_seed); every video is VAE-encoded once and noised with each
-    seed in turn. One int keeps the single cache at
-    <output_root>/<model>_fw_noised/<split>.
+    Forward noising q(x_t | x_0): z_t = sqrt(abar_t) z_0 + sqrt(1 - abar_t)
+    eps for every noise_timesteps value t, each z_t passed once through the
+    Transformer with label t. eps is one draw per video (generator seeded
+    with gaussian_seed, reset per video), shared by all timesteps. Keys:
+    t<t>_layer<l>_<pooling>. gaussian_seed may be a list: one complete cache
+    per seed, <output_root>/seed<s>/<model>_fw_noised/<split>, with each
+    video VAE-encoded once.
 
 inv_noised
-    DDIM inversion (method: ife, the Iteration-Free Fixed-Point Estimator
-    of recon.py) on an inversion_steps grid from t = 0 to t = 999.
-    Activations of noise level step k are tapped from IFE's own k-th network
-    call, on (z_hat_k, label grid[k + 1]); the inversion stops after the
-    last requested step. One activation per (step, layer, pooling), keyed
-    step<k>_layer<l>_<pooling>.
+    DDIM inversion (recon.py's ife method) on an inversion_steps grid from
+    t = 0 to 999. Step k's activations are tapped from IFE's own k-th network
+    call, on (z_hat_k, label grid[k + 1]); inversion stops after the last
+    requested step. Keys: step<k>_layer<l>_<pooling>.
 
-In both modes layers may be "all" (every Transformer block), only the
-activations are cached (no latents), and each tapped block output is pooled
-on the GPU with every activation_pooling: mean -> (1920,); spatial_mean
-drops the first of the 13 latent frames and averages each chunk of
-spatial_pooling_stride frames over frames and space -> (3, 1920) for a
-stride of 4. The cache goes to <output_root>/<model>_<mode>/<split>, e.g.
-<output_root>/CogVideoX-2b_fw_noised/Main (fw_noised with a list of seeds:
-<output_root>/seed<s>/CogVideoX-2b_fw_noised/Main).
+Only activations are cached (no latents). Layers may be "all". Each block
+output is pooled on the GPU with every activation_pooling: mean -> (1920,);
+spatial_mean drops the first of 13 latent frames and averages each chunk of
+spatial_pooling_stride frames over frames and space -> (3, 1920) for stride 4.
+Output: <output_root>/<model>_<mode>/<split>, e.g.
+<output_root>/CogVideoX-2b_fw_noised/Main.
 
 cache_data.dataset selects the videos:
-    phys2       IntPhys2: <data_root>/<split>/metadata.csv (split defaults to
-                Main), whole videos -> <output dir>/<split>.
-    physion_pp  Physion++ as written by preprocess_physion.py:
-                <data_root>/{readout_data,test_data}/<category>/videos/*.mp4
-                with <category>/metadata.csv. Each video is trimmed to its
-                frames before start_frame_for_prediction (the observable
-                part) and num_frames are sampled uniformly from those. Both
-                splits are cached in one pass (one model load, one loader)
-                but into separate split dirs, <output dir>/readout_data and
-                <output dir>/test_data. Their metadata.csv maps Physion++
-                onto the IntPhys2 columns (name = video_name, condition =
-                category, SceneIndex = scene = scenario_subfolder, type =
-                readout/test, label) plus start_frame_for_prediction,
-                scenario_subfolder, copy, pair_id.
-The cache files have the same format for both datasets.
+    phys2       IntPhys2, <data_root>/<split>/metadata.csv (split defaults
+                to Main) -> <output dir>/<split>. Metadata columns used:
+                SceneIndex, file_name, condition, type ({1,2}_Possible -> 1,
+                {1,2}_Impossible -> 0).
+    physion_pp  Physion++ from preprocess_physion.py:
+                <data_root>/{readout_data,test_data}/<category>/videos/*.mp4.
+                Each video is trimmed to the frames before
+                start_frame_for_prediction, then num_frames are sampled
+                uniformly. Both splits are cached in one pass into
+                <output dir>/readout_data and <output dir>/test_data, with a
+                metadata.csv mapping onto the IntPhys2 columns.
 
-Shared settings (data_root, output_root, null_text_embedding_path,
-batch_size, num_workers, overwrite, model, dataset) sit at
-the top of the cache_data section; a mode's own section overrides them.
-
-With an empty prompt (both modes), the T5 embedding of "" is read from
-null_text_embedding_path (default <output_root>/null_text_embedding.pt). If that file is missing, only the text encoder is
-loaded, the embedding is encoded once and saved there, and the encoder is
-freed. The pipeline that runs the Transformer is loaded without the T5
-encoder and tokenizer. A non-empty prompt is encoded with T5 as before.
-
-Raw metadata columns used: SceneIndex (scene; 0_1 and 0_2 are generations
-of scene 0), file_name (video path relative to the split directory),
-condition, and type ({1,2}_Possible -> 1, {1,2}_Impossible -> 0).
-
-Already-cached videos are skipped, so an interrupted run can resume. Each
-cache file is written under a .tmp name and renamed when complete, so a
-save cut off mid-write is redone on resume. The settings are written to
-cache_config.json up front and must match on a resume (set overwrite to
-rebuild). metadata.csv is written last.
-
-cache_data.model selects the model for either mode: CogVideoX-2b
-(cvx_model_path) or Video-repa-2b, i.e. CogVideoX-2b
-(video_repa_base_model_path: VAE, T5, scheduler) with the fine-tuned
-VideoREPA transformer (video_repa_transformer_path / _subfolder). Both have
-the same 30-block Transformer and noise schedule, so caching is identical
-otherwise. cache_config.json records the model; a cache dir never mixes
-models (caches from before this setting count as CogVideoX-2b).
-
-Settings are in the cache_data section of args.yaml; model settings (model
-paths, num_frames, height, width) come from its inference section.
+With an empty prompt, the T5 embedding of "" is read from
+null_text_embedding_path (default <output_root>/null_text_embedding.pt); if
+missing, it is encoded once and saved there. The Transformer pipeline is
+loaded without the T5 encoder.
 
     python cache_data.py
 """

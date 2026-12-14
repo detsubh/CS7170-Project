@@ -3,13 +3,9 @@
 """
 Video loading and preprocessing for the V-JEPA (v1) encoder.
 
-Raw videos are handled as (batch, frames, 3, H, W) tensors, as in
-models/DiTs/video_processing.py, and decoded the same way (diffusers'
-load_video with uniform frame sampling), so all models see frames from the
-same positions of every IntPhys2 video. preprocess_video returns
-(batch, frames, 3, resolution, resolution), ImageNet-normalized; the jepa
-encoder takes (batch, 3, frames, H, W), so get_activations.collect_activations
-permutes before the forward pass.
+Frames are sampled uniformly, resized to a square resolution, and
+ImageNet-normalized. Videos are (batch, frames, 3, H, W) tensors; the encoder
+expects (batch, 3, frames, H, W), which collect_activations permutes.
 """
 
 from typing import Optional
@@ -34,8 +30,7 @@ def load_video_tensor(
     Read a video file into a uint8 tensor of shape (1, frames, 3, H, W).
 
     If num_frames is set, num_frames frames are sampled uniformly across the
-    whole video, always including the first and last frames. Same sampling
-    as models/DiTs/video_processing.py.
+    whole video, always including the first and last frames.
     """
     from diffusers.utils import load_video
 

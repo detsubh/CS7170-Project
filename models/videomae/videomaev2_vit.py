@@ -1,21 +1,17 @@
 #!/usr/bin/env python3
 
 """
-Minimal VideoMAEv2 ViT encoder, for loading the checkpoint VideoREPA uses
-as its frozen teacher (vit_b_k710_dl_from_giant.pth).
+Minimal inference-only VideoMAEv2 ViT encoder that loads the released
+checkpoints (parameter names match). Dropout, drop path, cosine attention,
+and the classification head are omitted; forward returns the last block's
+output without a final norm.
 
 Adapted from OpenGVLab/VideoMAEv2 models/modeling_finetune.py (MIT License,
 Copyright (c) 2023 OpenGVLab) and VideoREPA's copy of it
-(finetune/models/cogvideox_t2v_align/models/ssl/VideoMAEv2.py). Parameter
-names match the released checkpoints. Inference only: drop path, dropout,
-cosine attention, gradient checkpointing, and the classification head
-(fc_norm, head) are left out. The forward pass returns the output of the
-last block with no final norm, exactly what VideoREPA aligns CogVideoX to.
+(finetune/models/cogvideox_t2v_align/models/ssl/VideoMAEv2.py).
 
-Position embeddings are the fixed sinusoidal table of the 16 x 224 x 224
-pretraining shape (8 x 14 x 14 tokens). For another token grid the table is
-resized the way VideoREPA does it: bicubic over (rows, cols) per temporal
-slice, then trilinear over time (VisionTransformer.interpolate_pos_embed).
+Position embeddings are the fixed sinusoidal table for 8 x 14 x 14 tokens;
+other token grids are resized (bicubic over rows/cols, trilinear over time).
 """
 
 from functools import partial

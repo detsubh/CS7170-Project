@@ -1,28 +1,21 @@
 #!/usr/bin/env python3
 """
-t-SNE of IntPhys2 possible vs impossible videos, plus t-SNE of the
-(impossible - possible) embedding differences, for one (layer, noise level)
-of a cache_data.py activation cache. Temporal features only (cache pooling
-"spatial_mean", (3, 1920) flattened to (5760,), as in probe.py).
+t-SNE of IntPhys2 possible vs impossible videos, and of the (impossible -
+possible) pair differences, for one (layer, noise level) of a cache_data.py
+activation cache. Temporal features only (pooling "spatial_mean", (3, 1920)
+flattened to 5760). noise_level is the cache's noise_level_steps (inverse)
+or noise_timesteps (forward) value.
 
-Put this file in the codebase root next to data.py. Set the run configuration
-in the `args` dict at the bottom of this file, then run:
-
-    python tsne.py
-
-noise_level is the value from the probe_metrics CSV, i.e. the cache's
-noise_level_steps value (inverse) or noise_timesteps value (forward).
+    python tsne.py        # set the `args` dict at the bottom first
 
 Outputs, in out_dir:
-    tsne_videos.png            t-SNE of every video, coloured possible/impossible,
-                               marker = condition, thin lines join matched pairs
-    tsne_differences.png       pair differences coloured by condition: t-SNE (left) and
-                               an uncentred linear projection (right) whose origin is
-                               "no difference"; x = mean-difference direction,
-                               y = top orthogonal direction
-    videos_embedding.csv       per-video t-SNE coordinates + metadata
-    pairs_embedding.csv        per-pair t-SNE and projection coordinates + metadata
-    summary.json               settings and difference-consistency statistics
+    tsne_videos.png        all videos, coloured by label, marker = condition,
+                           lines join matched pairs
+    tsne_differences.png   pair differences by condition: t-SNE (left), uncentred
+                           linear projection (right; x = mean-difference direction,
+                           y = top orthogonal direction)
+    videos_embedding.csv, pairs_embedding.csv   coordinates + metadata
+    summary.json           settings and difference-consistency statistics
 """
 
 import json

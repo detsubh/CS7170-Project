@@ -1,59 +1,44 @@
 #!/usr/bin/env python3
 
 """
-Trajectory accuracy of DDIM inversion methods for CogVideoX.
-
-Two modes, selected by `mode` in the `recon` section of args.yaml:
+Trajectory accuracy of DDIM inversion methods for CogVideoX. Mode is set by
+`mode` in the `recon` section of args.yaml:
 
 true_traj
-    Builds the reference trajectory for every video (paired with its caption
-    by index): naive DDIM inversion (the z_t ~ z_{t-1} approximation, as in
-    diffusion.add_inverse_DDIM_noise) over every training timestep, from the
-    clean latents at t = 0 to t = num_train_timesteps - 1 (999 for
-    CogVideoX, its pure-noise end). That is 999 steps and 1000 states, the
-    finest grid the schedule allows. The states are saved to
+    Reference trajectory per video (paired with its caption by index): naive
+    DDIM inversion (z_t ~ z_{t-1}, as in diffusion.add_inverse_DDIM_noise)
+    over every training timestep, t = 0 to 999 (1000 states). Saved to
     <true_trajectory_save_path>/<video_id>.pt.
 
 approx_traj
-    Runs each inversion method with approx_trajectory_steps steps on a grid
-    from t = 0 to t = 999 whose timesteps are all in the reference, matches
-    states by timestep, and records the relative error
-    ||z_t - z_t_ref|| / ||z_t_ref|| at every grid timestep after t = 0.
-    Methods:
-        gaussian         z_t = sqrt(abar_t) x_0 + sqrt(1 - abar_t) eps with one
-                         fixed-seed eps for all t (0 NFE; off-trajectory by
-                         construction).
-        euler            Naive DDIM inversion, the reference's scheme on a
-                         coarse grid (1 NFE/step).
-        heun             Naive predictor; corrector at the predicted latent
-                         with the next timestep label; the two eps estimates
-                         are averaged and the step redone. No corrector on the
-                         last step (Invisible Hand convention, 2K - 1 NFE).
-        fixed_point_J    J fixed-point iterations per step solving the exact
-                         inverse of the forward DDIM step, started from the
-                         current latent (J NFE/step).
-        ife              Iteration-Free Fixed-Point Estimator (Chen et al.,
-                         arXiv 2512.08547): the network input is estimated from
-                         the previous step's x_0 (1 NFE/step).
-    With reconstruct_videos, every method's terminal latent is denoised with
-    DDIM on the same grid reversed (CFG 1.0), decoded, and scored by PSNR
-    against the input video. A `reference` row does the same from the
-    reference's terminal noise, and a `vae_only` row gives the VAE ceiling.
-    Results go to <approx_trajectory_save_path>/trajectory_errors_K<K>.csv.
+    Runs each method with approx_trajectory_steps steps on a grid from t = 0
+    to 999 (all timesteps in the reference), matches states by timestep, and
+    records the relative error ||z_t - z_t_ref|| / ||z_t_ref|| at every grid
+    timestep after t = 0. Methods:
+        gaussian       z_t = sqrt(abar_t) x_0 + sqrt(1 - abar_t) eps, one
+                       fixed-seed eps for all t (0 NFE).
+        euler          naive DDIM inversion on the coarse grid (1 NFE/step).
+        heun           naive predictor, corrector at the predicted latent
+                       with the next timestep label; the two eps are
+                       averaged and the step redone. No corrector on the
+                       last step (2K - 1 NFE).
+        fixed_point_J  J fixed-point iterations per step solving the exact
+                       inverse of the forward DDIM step (J NFE/step).
+        ife            Iteration-Free Fixed-Point Estimator (Chen et al.,
+                       arXiv 2512.08547): network input estimated from the
+                       previous step's x_0 (1 NFE/step).
+    With reconstruct_videos, each method's terminal latent is denoised with
+    DDIM on the reversed grid (CFG 1.0), decoded, and scored by PSNR against
+    the input video; a `reference` row starts from the reference's terminal
+    noise and a `vae_only` row gives the VAE ceiling.
+    Results: <approx_trajectory_save_path>/trajectory_errors_K<K>.csv.
 
-Conventions:
-    * Latents stay float32; only the Transformer input uses the model dtype.
-    * a_t = sqrt(abar_t), s_t = sqrt(1 - abar_t), from the scheduler's
-      alphas_cumprod (CogVideoX's include its SNR shift and zero terminal
-      SNR, so a_999 = 0).
-    * "Naive" steps follow add_inverse_DDIM_noise: the model sees the current
-      latent with the *target* timestep label, and its output is read with
-      the current level's coefficients. Fixed-point, IFE, and DDIM sampling
-      use the matching label for the latent they evaluate.
-    * DDIM sampling here is the scheduler's eta = 0 step written for an
-      explicit grid (the approx grid is not uniformly spaced, so
-      scheduler.step's prev_timestep rule cannot be used).
-    * CFG is fixed at 1.0 (conditional prediction only).
+Conventions: latents are float32 (only the Transformer input uses the model
+dtype); a_t = sqrt(abar_t), s_t = sqrt(1 - abar_t) from the scheduler's
+alphas_cumprod (a_999 = 0). "Naive" steps feed the current latent with the
+*target* timestep label and read the output with the current level's
+coefficients; fixed-point, IFE, and sampling use the matching label. DDIM
+sampling is the eta = 0 step on an explicit (non-uniform) grid. CFG is 1.0.
 
     python recon.py
 """

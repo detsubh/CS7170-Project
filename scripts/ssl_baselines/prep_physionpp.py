@@ -1,40 +1,31 @@
 #!/usr/bin/env python
 """
-Turn the Physion++ readout and test sets into an IntPhys2-style split that
-cache_features.py can read, without changing the repo code.
+Convert the unzipped Physion++ readout and test sets into an IntPhys2-style
+split (one PhysionPP split with metadata.csv and videos/) for the SSL baseline
+caching scripts.
 
-Input (unzipped readout_data.zip and test_data.zip, README step 5):
+Input:
     <src>/readout_data_v1/<scenario>_pp/<variant>/NNNN_img.mp4 + NNNN.pkl
-    <src>/testdata_v1/physionpp-*_merge_*.csv                  (official test list)
+    <src>/testdata_v1/physionpp-*_merge_*.csv                  official test list
     <src>/testdata_v1/<scenario>_pp-copy{0,1}/<variant>/NNNN_img.mp4
 
 Output:
     <out>/PhysionPP/metadata.csv
     <out>/PhysionPP/videos/<name>.mp4   frames 0 .. start_frame_for_prediction - 1
+(the outcome is never shown). Readout trials train the probe, the official
+test list (copy0/copy1 pairs, opposite outcomes) tests it; the sbatch splits
+on the name prefix readout_ / test_.
 
-Protocol (Physion++ paper): the model sees the video only up to
-start_frame_for_prediction, i.e. the property-inference part and the start of
-the prediction clip, never the outcome. Label 1 = the target touches the zone.
-Readout trials (800) train the probe, the official test list (copy0/copy1
-pairs with opposite outcomes) tests it; the sbatch splits on the name prefix
-(readout_ / test_) when SPLIT=PhysionPP.
-
-metadata.csv uses IntPhys2's columns so the loaders work unchanged:
+metadata.csv (IntPhys2 columns):
     name        readout_<scenario>_<variant>_NNNN or test_<scenario>_copyK_<variant>_NNNN
     SceneIndex  R<n> per readout trial; T<n> shared by a test copy0/copy1 pair
-                (pair_by=SceneIndex then compares the two copies)
     condition   scenario, e.g. bouncy_wall
     type        1_Possible if the target contacts the zone, else 2_Impossible
-                (the loaders map these to label 1 / 0; "possible" here just means
-                "contact")
 plus extra columns (subset, property, scenario, variant, trial, copy,
 start_frame, contact, source) that the loaders ignore.
 
-Usage (CPU only; on a compute node, e.g.
-  srun --partition=short --cpus-per-task=8 --mem=8G --time=01:00:00 \
-       ~/venvs/cs7170/bin/python -I scripts/ssl_baselines/prep_physionpp.py):
     python -I scripts/ssl_baselines/prep_physionpp.py [--src DIR] [--out DIR] [--workers N] [--limit N]
-Re-running skips clips that already exist, so a timed-out run can be resumed.
+Existing clips are skipped, so an interrupted run can be resumed.
 """
 import argparse
 import os

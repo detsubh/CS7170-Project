@@ -1,22 +1,13 @@
 #!/usr/bin/env python3
 
 """
-CogVideoX-2B local inference.
+CogVideoX-2B local text-to-video inference. Settings are read from the
+inference section of args.yaml (see get_activations.py to also extract
+activations).
 
-All settings are read from the inference section of a YAML config
-(args.yaml next to this script by default):
+    python inference.py [--config args.yaml]
 
-    python inference.py
-    python inference.py --config args.yaml
-
-To also extract intermediate Transformer activations, use get_activations.py.
-
-Recommended CogVideoX-2B settings:
-
-    dtype: float16
-    resolution: 720 x 480
-    number of frames: 49
-    number of inference steps: 50 for normal generation
+Recommended: float16, 720 x 480, 49 frames, 50 inference steps.
 """
 
 import argparse

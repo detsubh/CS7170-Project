@@ -1,48 +1,28 @@
 #!/usr/bin/env python3
 
 """
-Copy the RGB videos of selected Physion++ categories out of the raw readout
-and test downloads into one flat folder per category, with a CSV of labels
-and timing frames.
+Copy the RGB videos of selected Physion++ categories from the raw readout and
+test downloads into one flat folder per category, with a labels/timing CSV.
+Settings: the preprocess_physion section of models/DiTs/args.yaml.
 
-Settings are in the preprocess_physion section of models/DiTs/args.yaml:
-readout_data_root, test_data_root, output_readout_data_root,
-output_test_data_root, categories (e.g. mass_dominoes_pp), overwrite.
-
-Source layout (raw download):
-
+Source (raw download):
     <readout_data_root>/readout_data_v1/<category>/<sub>/NNNN_img.mp4, NNNN.pkl
     <test_data_root>/testdata_v1/<category>-copy{0,1}/<sub>/NNNN_img.mp4, NNNN.pkl
     <test_data_root>/testdata_v1/physionpp-*_merge_*.csv   official test list
+copy0/copy1 are matched pairs (same <sub>/NNNN, opposite label); only the
+official test trials listed in the merge CSVs are copied.
 
-copy0 and copy1 hold matched pairs: the same <sub>/NNNN in both starts from
-the same scene but has a different latent property and the opposite label.
-The test folders hold more trials than the benchmark; only the official ones
-(listed in the merge CSVs, 192 per property) are copied.
+Output, per split: <output_root>/<category>/{videos/<video_name>.mp4, metadata.csv}
+video_name = <category>_<sub>_<NNNN> (readout) or
+<category>-copy<k>_<sub>_<NNNN> (test).
 
-Output layout (per split):
+metadata.csv columns: video_name, label (1 if the red object hits the yellow
+one), start_frame_of_the_clip, start_frame_after_curtain,
+start_frame_for_prediction (empty without a curtain), scenario_subfolder,
+source_path; test only: copy, pair_id (shared by a matched pair), official.
 
-    <output_root>/<category>/
-        videos/<video_name>.mp4
-        metadata.csv
-
-video_name follows the official CSV naming without the _img.mp4 suffix:
-<category>_<sub>_<NNNN> (readout) or <category>-copy<k>_<sub>_<NNNN> (test).
-
-metadata.csv columns:
-    video_name
-    label                       1 if the red object hits the yellow one, else 0
-    start_frame_of_the_clip     first frame of the post-curtain scene
-    start_frame_after_curtain   offset from start_frame_of_the_clip
-    start_frame_for_prediction  frames before it are observable
-    scenario_subfolder, source_path (relative to the split root)
-    test only: copy (0/1), pair_id (<sub>_<NNNN>, shared by a matched pair),
-               official (always 1, since only official trials are copied)
-Timing columns are empty for scenarios without a curtain.
-
-metadata.csv is written last, so a category without it is incomplete. A
-category with metadata.csv is skipped unless overwrite is True; an incomplete
-one is rebuilt, reusing videos already copied with the right size.
+metadata.csv is written last: a category with it is skipped unless overwrite
+is True; an incomplete one is rebuilt, reusing correctly sized videos.
 
     python preprocess_physion.py
 """

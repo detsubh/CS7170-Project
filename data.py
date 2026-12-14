@@ -1,71 +1,47 @@
 #!/usr/bin/env python3
 
 """
-IntPhys2 data loading for linear probes, from the cache written by
-cache_data.py. Raw videos are never read here.
+IntPhys2 / Physion++ data loading for linear probes, from the cache written
+by cache_data.py. Raw videos are never read here.
 
-Cache layout (this module owns the format; cache_data.py imports it):
+Cache layout (this module owns the format), one dir per split:
 
     <cache_root>/<split>/
-        cache_config.json   encoding settings: num_frames, height, width,
-                            model (CogVideoX-2b or Video-repa-2b), model_path
-                            (+ transformer_path, transformer_subfolder for
-                            Video-repa-2b), dtype, store_activations,
-                            timesteps, layers, seeds, prompt, pooling
-        metadata.csv        one row per cached video: name, SceneIndex,
-                            scene, file_name, condition, type, label,
-                            cache_file
-        videos/<name>.pt    dict with
-                                latents: fp16 (13, 16, 60, 90) VAE latents
-                                activations: {activation_key(t, layer, seed):
-                                              fp16}, one per combination of
-                                              timesteps x layers x seeds
-                                label, condition, scene, SceneIndex, file_name
-
-Activation shapes depend on pooling: mean -> (1920,), time -> (latent
-frames, 1920), none -> (tokens, 1920).
-
-Activations are read with any combination of timesteps, layers, and seeds
-(see CachedIntPhys2Dataset), stacked as (timesteps, layers, seeds, *shape).
-Like indexing, None selects every cached value, a list selects those values
-in order, and a single int selects one value and drops that dimension.
-
-Activation caches of cache_data.py (modes fw_noised and inv_noised) use the
-same layout under <output_root>/<model>_<mode>/<split>/ (e.g.
-CogVideoX-2b_fw_noised/Main). cache_config.json has split, num_frames,
-height, width, model, model_path (+ transformer_path,
-transformer_subfolder), dtype, layers, prompt, activation_pooling,
-spatial_pooling_stride, and noising:
-    "forward"   gaussian_seed, noise_timesteps
-    "inverse"   method, inversion_steps, ife_initial_estimate, grid,
-                noise_level_steps, step_timesteps
-Their videos/<name>.pt hold no latents, only
-    activations: {forward_activation_key(t, layer, pooling) or
-                  inverse_activation_key(step, layer, pooling): fp16}, one
-                 per combination of noise levels x layers x
-                 activation_pooling
-    label, condition, scene, SceneIndex, file_name
-cache_config.json also records dataset (phys2 or physion_pp) and
-frame_sampling (whole_video, or until_start_frame_for_prediction).
-Physion++ caches have two split dirs, readout_data and test_data (train
-the probe on readout, evaluate on test, instead of split_by_scene); their
-metadata.csv uses the same columns (name = video_name, condition =
-category, SceneIndex = scene = scenario_subfolder, type = readout/test)
-followed by start_frame_for_prediction, scenario_subfolder, copy, and
-pair_id, which load_cache_metadata ignores.
-For inverse noising, step k is the k-th network call of the inversion, made
-at timestep label step_timesteps[k] (= grid[k + 1]). Shapes: mean ->
-(1920,), spatial_mean -> ((latent_frames - 1) / spatial_pooling_stride,
-1920), e.g. (3, 1920). One combination is read with
-CachedNoisedActivationDataset.
+        cache_config.json   encoding settings (num_frames, height, width,
+                            model, model_path, dtype, layers, prompt, ...)
+        metadata.csv        one row per video: name, SceneIndex, scene,
+                            file_name, condition, type, label, cache_file
+        videos/<name>.pt    dict: label, condition, scene, SceneIndex,
+                            file_name, plus
+                              latents: fp16 (13, 16, 60, 90)   [latent caches]
+                              activations: {key: fp16}          [all caches]
 
 metadata.csv is written last, so a cache without it is incomplete. label is
-1 for possible and 0 for impossible. scene is the base SceneIndex (0, 0_1
-and 0_2 are generations of scene 0) and drives the train/test split.
+1 for possible and 0 for impossible. scene is the base SceneIndex (0, 0_1,
+0_2 are generations of scene 0) and drives the train/test split.
 
-    python data.py --cache_root <cache dir> --feature latents
-    python data.py --cache_root <cache dir> --feature activations \
-        --timesteps 300 --layers 10 18 --seeds 0 1
+Latent caches: activations keyed by activation_key(timestep, layer, seed),
+shape (1920,) for pooling mean, (latent frames, 1920) for time, (tokens,
+1920) for none. Selected as timesteps x layers x seeds, stacked as
+(timesteps, layers, seeds, *shape); None selects all cached values, a list
+those values, an int one value with its dimension dropped.
+
+Noised activation caches (<output_root>/<model>_<fw_noised|inv_noised>/<split>/):
+no latents; activations keyed by forward_activation_key(t, layer, pooling)
+or inverse_activation_key(step, layer, pooling), pooling mean -> (1920,) or
+spatial_mean -> ((latent_frames - 1) / spatial_pooling_stride, 1920), e.g. (3, 1920). cache_config.json
+adds dataset (phys2 | physion_pp), frame_sampling, activation_pooling,
+spatial_pooling_stride and noising: "forward" (gaussian_seed,
+noise_timesteps) or "inverse" (method, inversion_steps, grid,
+noise_level_steps, step_timesteps; step k is made at timestep
+step_timesteps[k] = grid[k + 1]). Read with CachedNoisedActivationDataset.
+
+Physion++ caches have splits readout_data (train) and test_data (test)
+instead of split_by_scene; metadata.csv has the same columns (name =
+video_name, condition = category, SceneIndex = scene = scenario_subfolder,
+type = readout/test) plus extras that load_cache_metadata ignores.
+
+    python data.py --cache_root <cache dir> --feature activations --timesteps 300 --layers 10 18 --seeds 0 1
 """
 
 import argparse

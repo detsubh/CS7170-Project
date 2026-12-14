@@ -2,113 +2,64 @@
 
 """
 Train linear probes that predict possible (1) vs. impossible (0) videos from
-the pooled Transformer activations cached by cache_data.py.
+the pooled activations cached by cache_data.py (format in data.py). Settings:
+probe section of args.yaml.
 
-probe.data.model and probe.data.mode are lists (a single value also works),
-and every (model, mode) combination is probed in turn, each from its own
-<model>_<mode> cache. If one combination fails (e.g. its cache is missing),
-the error is logged, the others still run, and the script exits with an
-error listing the failed combinations.
+probe.data.model and probe.data.mode are lists; every (model, mode) pair is
+probed from its <model>_<mode> cache. A failing pair is logged, the others
+still run, and the script exits with an error listing the failures.
 
-For each combination, one probe is trained, independently, for every
-(noise level, layer, pooling) of the cache: every noise_timesteps value
-(fw_noised) or noise_level_steps value (inv_noised), every cached
-Transformer block, and every activation_pooling. mean activations are
-(1920,); spatial_mean activations, (3, 1920), are flattened to (5760,)
-before the linear layer. With standardize (default True), each probe
-standardizes its features with its train set's mean and std.
+One probe is trained, independently, per (noise level, layer, pooling) of the
+cache. spatial_mean activations (3, 1920) are flattened to (5760,). With
+standardize (default True), features use the train set's mean and std.
 
-Early stopping (probe.train patience, metric, tolerance, select_best,
-val_fraction): with patience set, after every epoch the probe scores metric
-(loss or a probe metric, e.g. auroc) on the dataset's monitored set:
-    phys2       a validation set: val_fraction of each fold's training
-                scenes, held out (data.split_by_scene, seeded with cv_seed,
-                so scenes are not shared and every condition is spread over
-                both); the probe trains on the rest. Recorded as val_<name>.
-    physion_pp  the dedicated test set (test_data); the probe trains on the
-                whole readout_data. Recorded as test_<name>. The test set
-                thus picks the epoch, so its reported metrics are an
-                optimistic estimate.
-An epoch improves on the best so far when it beats it by more than
-tolerance (lower is better for loss, higher for the others); training stops
-after patience epochs without improvement, or after epochs. With
-select_best the probe is reset to its best epoch's weights before it is
-scored; otherwise it keeps the weights of the epoch it stopped at. With
-patience null, every probe trains for epochs epochs on the whole training
-set, with no validation set.
+Data: the cache folder <model>_<mode> is searched under train_root and
+test_root (the root, a direct subfolder, or a unique folder at any depth).
+    phys2       <model>_<mode>/Main, cv_folds-fold (default 4)
+                cross-validation grouped by scene (data.kfold_by_scene,
+                shuffled with cv_seed); test_root unused. With
+                intphy2_metadata_path set, videos come from that shared
+                metadata.csv instead of each cache's Main/metadata.csv.
+    physion_pp  train on <model>_<mode>/readout_data (train_root), test on
+                test_data (test_root); a single fold.
 
-Data (probe.data in args.yaml): the cache folder <model>_<mode> (e.g.
-CogVideoX-2b_inv_noised, as cache_data.py names it) is searched for under
-train_root and test_root: the root itself, its direct subfolder, or a
-folder at any depth below it, which must be unique.
-    phys2       <model>_<mode>/Main under train_root, evaluated with
-                cv_folds-fold (default 4) cross-validation grouped by scene
-                (data.kfold_by_scene): all videos of a scene share a fold,
-                each condition's scenes are spread over the folds, and the
-                fold assignment is shuffled with cv_seed. Every probe is
-                trained cv_folds times, each time testing on one fold and
-                training on the others. test_root is unused. With
-                intphy2_metadata_path set, its videos come from that one
-                shared metadata.csv (raw IntPhys2 or cache format) for every
-                (model, mode), not from each cache's Main/metadata.csv; the
-                cache folder then only needs Main/cache_config.json and a
-                cache file for every listed video.
-    physion_pp  train on <model>_<mode>/readout_data under train_root, test
-                on <model>_<mode>/test_data under test_root (Physion++'s own
-                split, a single fold); cv_folds, cv_seed, and val_fraction
-                are unused.
-The cache format is defined in data.py (codebase root). Each cache file is
-read once per noise level, memory-mapped so only that level's activations
-are loaded; the folds are slices of those features. Within a noise level
-every fold trains all the level's probes in turn. The only progress logged
-is "<model> | <mode> | fold k/K" as each fold starts (phys2), or
-"<model> | <mode>" once per combination (physion_pp); errors are still
-logged.
+Early stopping (patience, metric, tolerance, select_best, val_fraction):
+with patience set, each epoch scores metric on a monitored set, and training
+stops after patience epochs without improvement (> tolerance) or after
+epochs; select_best restores the best epoch's weights.
+    phys2       a validation set of val_fraction of each fold's training
+                scenes (val_<name>).
+    physion_pp  the test set itself (test_<name>), so its reported metrics
+                are optimistic.
+With patience null, probes train for epochs epochs with no validation set.
 
-probe.metrics may hold accuracy, precision, recall, f1, and auroc; precision,
-recall, and f1 are macro averages over the two classes. They and the
-cross-entropy are computed, per fold, on the train (the videos the probe
-was fit on), validation (with early stopping), and test sets, and on the
-test set per condition (the category for Physion++).
+Metrics (probe.metrics: accuracy, precision, recall, f1, auroc; the first
+three macro-averaged) and cross-entropy are computed per fold on train,
+validation, and test sets, and on test per condition (category for
+Physion++).
 
-Results go to one CSV per (model, mode) combination, all in the same folder:
-<result_output_root>/<dataset>/probe_metrics_<model>_<mode>.csv (e.g.
-probe_metrics_CogVideoX-2b_inv_noised.csv). It has one row per probe: every
-metric averaged over the folds, with its std over the folds (population
-std, *_std columns) for the overall train, val, and test metrics when there
-is more than one fold. num_train, num_val, and num_test are the mean fold
-sizes; epochs_trained and best_epoch (1-based, early stopping only) the
-mean over the folds. With early stopping it also records es_metric,
-patience, tolerance, select_best, and val_fraction. Per-fold results and
-the fold assignment are not saved.
-A probe's row is appended as soon as all its folds are trained; with
-overwrite False, probes already in the file are skipped, so an interrupted
-run resumes (it must use the same cv_folds, cv_seed, and early stopping
-settings).
+Output, one CSV per (model, mode): <result_output_root>/<dataset>/
+probe_metrics_<model>_<mode>.csv, one row per probe, metrics averaged over
+folds (*_std = population std over folds), plus num_train/val/test,
+epochs_trained, best_epoch, and the early-stopping settings. A row is
+appended when all its folds finish; with overwrite False, finished probes are
+skipped, so an interrupted run resumes (same cv_folds, cv_seed, early
+stopping).
 
-Relative surprise (phys2 only): every IntPhys2 SceneIndex has two pairs of
-videos, type <k>_Possible and <k>_Impossible (k = 1, 2), and a SceneIndex
-lies in one CV fold. Each probe (its best epoch with select_best) scores
-the videos of its held-out fold; a video's surprise is the log-odds that it
-is impossible, z = logit_impossible - logit_possible, and sigmoid(z) =
-P(impossible). Per pair, the relative surprise is z(impossible video) -
-z(possible video) (rel_surprise_logit) and sigmoid(z_impossible) -
-sigmoid(z_possible) (rel_surprise_sigmoid, in [-1, 1]); positive means the
-probe finds the impossible video more surprising. Each SceneIndex's value is
-the mean over its pairs. They are written next to the metrics file:
-    relative_surprise_<model>_<mode>.csv         one row per probe: the
-        mean over each fold's scenes, then the mean over the folds (with
-        *_std, population std over the folds), overall and per condition
-        (rel_surprise_<logit|sigmoid>_<condition>); num_scenes is the number
-        of SceneIndex scored.
-    relative_surprise_scenes_<model>_<mode>.csv  one row per probe and
-        SceneIndex: its fold (1-based), scene, condition, num_pairs, and
-        relative surprise.
-A probe's surprise rows are written just before its metrics row, which
-marks it done; on resume, surprise rows of probes not in the metrics file
-are dropped.
-
-Settings are in the probe section of args.yaml.
+Relative surprise (phys2 only): each IntPhys2 SceneIndex has two pairs of
+videos (<k>_Possible / <k>_Impossible, k = 1, 2). A held-out video's
+surprise is z = logit_impossible - logit_possible. Per pair, relative
+surprise = z(impossible) - z(possible) (rel_surprise_logit) and
+sigmoid(z_imp) - sigmoid(z_pos) (rel_surprise_sigmoid, in [-1, 1]); positive
+means the impossible video is more surprising. A scene's value is the mean
+over its pairs. Written next to the metrics file:
+    relative_surprise_<model>_<mode>.csv         per probe: mean over each
+        fold's scenes, then over folds (*_std), overall and per condition;
+        num_scenes = SceneIndex scored.
+    relative_surprise_scenes_<model>_<mode>.csv  per probe and SceneIndex:
+        fold, scene, condition, num_pairs, relative surprise.
+Surprise rows are written just before the probe's metrics row; on resume,
+those of probes missing from the metrics file are dropped.
 
     python probe.py
 """
