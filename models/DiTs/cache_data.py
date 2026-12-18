@@ -46,6 +46,11 @@ null_text_embedding_path (default <output_root>/null_text_embedding.pt); if
 missing, it is encoded once and saved there. The Transformer pipeline is
 loaded without the T5 encoder.
 
+With several GPUs (cache_data.num_gpus, default all visible), one process per
+GPU loads its own model copy and encodes a disjoint round-robin shard of the
+videos, all writing into the same cache directories. One GPU or CPU runs
+in-process.
+
     python cache_data.py
 """
 
@@ -59,6 +64,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 import pandas as pd
 import torch
+import torch.multiprocessing as mp
 from torch.utils.data import DataLoader, Dataset
 from tqdm.auto import tqdm
 import yaml
@@ -79,6 +85,7 @@ from utils import (
     text_encoder_path,
     load_inference_config,
     make_generator,
+    model_dimensions,
 )
 from video_processing import load_video_tensor, preprocess_video
 
@@ -1216,6 +1223,8 @@ def encode_activation_videos(
     config: Dict[str, Any],
     prompt_embeds: Optional[torch.Tensor],
     batch_fn: BatchFn,
+    rank: int = 0,
+    world_size: int = 1,
 ):
     """
     VAE-encode every video in todo (of any split) once and, for each variant
@@ -1226,7 +1235,9 @@ def encode_activation_videos(
     video settings and prompt. prompt_embeds come from
     prepare_prompt_embeds; None encodes the prompt with the pipeline's T5.
     """
-    log_activation_settings(variants, pipe)
+    if rank == 0:
+        log_activation_settings(variants, pipe)
+
     cache_config = variants[0][1]
 
     with torch.inference_mode():
@@ -1236,9 +1247,15 @@ def encode_activation_videos(
 
     loader = make_video_loader(todo, cache_config, config)
     splits = "+".join(todo["split"].unique())
+    gpu = f"[gpu {rank}] " if world_size > 1 else ""
 
     for video, indices in tqdm(
-        loader, desc=f"Caching {cache_config['dataset']} {config['mode']} {splits}"
+        loader,
+        desc=(
+            f"{gpu}{cache_config['model']} {config['mode']} "
+            f"{cache_config['dataset']} {splits}"
+        ),
+        position=rank,
     ):
         rows = [todo.iloc[index] for index in indices.tolist()]
 
@@ -1272,6 +1289,136 @@ def encode_activation_videos(
                 )
 
 
+def shard_todo(todo: pd.DataFrame, world_size: int, rank: int) -> pd.DataFrame:
+    """Round-robin shard of todo for one worker; shards never overlap."""
+    return todo.iloc[rank::world_size].reset_index(drop=True)
+
+
+def resolve_num_gpus(config: Dict[str, Any], num_videos: int) -> int:
+    """
+    Workers to run: cache_data.num_gpus (None: every visible GPU), at most the
+    visible GPUs and the videos to encode; 1 without CUDA (single device).
+    """
+    available = torch.cuda.device_count()
+
+    if available == 0:
+        return 1
+
+    requested = config.get("num_gpus")
+
+    if requested is None:
+        count = available
+    else:
+        count = int(requested)
+
+        if count < 1:
+            raise ValueError(f"num_gpus must be >= 1 or null, got {requested!r}.")
+
+        if count > available:
+            LOGGER.warning(
+                "num_gpus=%d but only %d GPUs are visible; using %d.",
+                count,
+                available,
+                available,
+            )
+
+    return max(1, min(count, available, num_videos))
+
+
+def cache_worker(
+    rank: int,
+    world_size: int,
+    todo: pd.DataFrame,
+    variants: Sequence[CacheVariant],
+    config: Dict[str, Any],
+    inference_config,
+    prompt_embeds: Optional[torch.Tensor],
+    batch_fn: BatchFn,
+    skip_components: Sequence[str],
+    model_dims: Tuple[int, int],
+):
+    """
+    Encode this rank's shard of todo with its own copy of the model. The
+    device stays the string "cuda" (now cuda:rank), so make_generator keeps
+    its CUDA generator and the noise doesn't depend on the GPU count.
+    """
+    if torch.cuda.is_available():
+        torch.cuda.set_device(rank)
+
+    shard = shard_todo(todo, world_size, rank)
+
+    LOGGER.info("Worker %d/%d: %d videos.", rank, world_size, len(shard))
+
+    pipe, device, _ = load_config_pipeline(
+        inference_config,
+        skip_components=skip_components,
+        model=model_of(config),
+    )
+
+    dims = (
+        len(pipe.transformer.transformer_blocks),
+        pipe.scheduler.config.num_train_timesteps,
+    )
+
+    if dims != tuple(model_dims):
+        raise RuntimeError(
+            f"Loaded model has (blocks, num_train_timesteps) = {dims}, but the "
+            f"cache settings were built for {tuple(model_dims)}."
+        )
+
+    encode_activation_videos(
+        shard,
+        variants,
+        pipe,
+        device,
+        config,
+        prompt_embeds,
+        batch_fn,
+        rank=rank,
+        world_size=world_size,
+    )
+
+
+def run_on_gpus(
+    todo: pd.DataFrame,
+    variants: Sequence[CacheVariant],
+    config: Dict[str, Any],
+    inference_config,
+    prompt_embeds: Optional[torch.Tensor],
+    batch_fn: BatchFn,
+    skip_components: Sequence[str],
+    model_dims: Tuple[int, int],
+):
+    """
+    Encode todo on every GPU in parallel: one process per GPU, each with its
+    own model copy and a disjoint shard, writing straight to the cache
+    directories. A failed worker raises here, before metadata.csv is written.
+    """
+    world_size = resolve_num_gpus(config, len(todo))
+    args = (
+        world_size,
+        todo,
+        variants,
+        config,
+        inference_config,
+        prompt_embeds,
+        batch_fn,
+        skip_components,
+        model_dims,
+    )
+
+    if world_size == 1:
+        cache_worker(0, *args)
+        return
+
+    LOGGER.info(
+        "Caching %d videos on %d GPUs (one model copy and one shard each).",
+        len(todo),
+        world_size,
+    )
+    mp.spawn(cache_worker, args=args, nprocs=world_size, join=True)
+
+
 def cache_activation_split(
     config: Dict[str, Any],
     build_variants_fn: Callable[..., List[CacheVariant]],
@@ -1294,32 +1441,32 @@ def cache_activation_split(
         config, inference_config, config["batch_size"]
     )
 
-    # Loaded up front: layers: all needs the number of Transformer blocks.
-    pipe, device, _ = load_config_pipeline(
-        inference_config,
-        skip_components=skip_components,
-        model=model_of(config),
+    # layers: all needs the number of Transformer blocks; read from the model
+    # configs so the weights are only loaded by the GPU workers.
+    num_blocks, num_train_timesteps = model_dimensions(
+        inference_config, model_of(config)
     )
 
     variants = build_variants_fn(
         config,
         inference_config,
-        num_blocks=len(pipe.transformer.transformer_blocks),
-        num_train_timesteps=pipe.scheduler.config.num_train_timesteps,
+        num_blocks=num_blocks,
+        num_train_timesteps=num_train_timesteps,
     )
 
     run_splits(
         config,
         variants,
         splits,
-        lambda todo: encode_activation_videos(
+        lambda todo: run_on_gpus(
             todo,
             variants,
-            pipe,
-            device,
             config,
+            inference_config,
             prompt_embeds,
             batch_fn,
+            skip_components,
+            (num_blocks, num_train_timesteps),
         ),
     )
 
@@ -1341,20 +1488,27 @@ MODES = {
 }
 
 
-def merge_config(config_all: Dict[str, Any], mode: str) -> Dict[str, Any]:
+def as_list(value: Any) -> List[Any]:
+    """value as a deduplicated list (in the given order); a scalar gives [value]."""
+    values = value if isinstance(value, (list, tuple)) else [value]
+
+    return list(dict.fromkeys(values))
+
+
+def merge_config(config_all: Dict[str, Any], mode: str, model: str) -> Dict[str, Any]:
     """
-    The settings of one mode: the shared keys of the cache_data section
-    (data_root, output_root, batch_size, ...) overridden by the mode's own
-    section, plus model, dataset (both shared), and mode (names the output
-    folder).
+    The settings of one (mode, model) combination: the shared keys of the
+    cache_data section (data_root, output_root, batch_size, ...) overridden by
+    the mode's own section, plus model, dataset (shared), and mode (names the
+    output folder).
     """
     shared = {
         key: value
         for key, value in config_all.items()
-        if key not in MODES and key != "mode"
+        if key not in MODES and key not in ("mode", "model")
     }
     config = {**shared, **(config_all.get(mode) or {})}
-    config["model"] = resolve_model(config.get("model") or DEFAULT_MODEL)
+    config["model"] = resolve_model(model or DEFAULT_MODEL)
     config["dataset"] = dataset_of(config)
     config["mode"] = mode
 
@@ -1364,29 +1518,47 @@ def merge_config(config_all: Dict[str, Any], mode: str) -> Dict[str, Any]:
 def main():
     with open(DEFAULT_CONFIG_PATH, "r", encoding="utf-8") as f:
         config_all = yaml.safe_load(f)["cache_data"]
-        mode = config_all["mode"]
 
-    if mode not in MODES:
-        raise ValueError(f"mode must be one of {list(MODES)}, got {mode!r}.")
+    modes = as_list(config_all["mode"])
+    models = [resolve_model(model) for model in as_list(config_all.get("model") or DEFAULT_MODEL)]
+    unknown = [mode for mode in modes if mode not in MODES]
 
-    config = merge_config(config_all, mode)
-    seeds, per_seed = resolve_gaussian_seeds(config.get("gaussian_seed", 0))
-    output_dirs = (
-        [output_dir_for(config, seed) for seed in seeds]
-        if mode == "fw_noised" and per_seed
-        else [output_dir_for(config)]
-    )
+    if unknown:
+        raise ValueError(f"mode must be from {list(MODES)}, got {unknown!r}.")
+
+    # Every combination is built (and so validated) before any model loads.
+    combinations = [
+        merge_config(config_all, mode, model) for model in models for mode in modes
+    ]
+
     LOGGER.info(
-        "Caching %s %s with %s into %s.",
-        config["dataset"],
-        mode,
-        config["model"],
-        ", ".join(str(path) for path in output_dirs),
+        "Caching %d combinations: models %s x modes %s.",
+        len(combinations),
+        models,
+        modes,
     )
 
-    MODES[mode](config)
+    for number, config in enumerate(combinations, start=1):
+        mode = config["mode"]
+        seeds, per_seed = resolve_gaussian_seeds(config.get("gaussian_seed", 0))
+        output_dirs = (
+            [output_dir_for(config, seed) for seed in seeds]
+            if mode == "fw_noised" and per_seed
+            else [output_dir_for(config)]
+        )
+        LOGGER.info(
+            "[%d/%d] Caching %s | noise mode: %s | model: %s | into %s.",
+            number,
+            len(combinations),
+            config["dataset"],
+            mode,
+            config["model"],
+            ", ".join(str(path) for path in output_dirs),
+        )
 
-    LOGGER.info("Finished successfully.")
+        MODES[mode](config)
+
+    LOGGER.info("Finished successfully (%d combinations).", len(combinations))
 
 
 if __name__ == "__main__":

@@ -89,16 +89,17 @@ recon:
 
 
 cache_data:
-  mode: fw_noised
-  model: 'CogVideoX-2b' # can take values 'Video-repa-2b' or 'CogVideoX-2b'
-  dataset : 'phys2' # can take values 'physion_pp' or 'phys2'
+  mode: ['inv_noised', 'fw_noised'] # can take values 'inv_noised' or 'fw_noised'
+  model: ['CogVideoX-2b', 'Video-repa-2b'] # can take values 'Video-repa-2b' or 'CogVideoX-2b'
+  dataset : 'physion_pp' # can take values 'physion_pp' or 'phys2'
 
-  data_root: /path/to/data/IntPhys2/
-  output_root: /path/to/cache/phys2/fw_noised_seeds
-  null_text_embedding_path: ./null_text_embedding.pt
+  data_root: /courses/CS7170.202710/students/de.t/data/processed_physion_pp/processed_physion_pp_splits/part1
+  output_root: /courses/CS7170.202710/students/de.t/code/cached_data/physion_pp/
+  null_text_embedding_path: /courses/CS7170.202710/students/de.t/code/models/cvx/null_text_embedding.pt
 
   batch_size: 1
-  num_workers: 2
+  num_workers: 2 # DataLoader workers per GPU process
+  num_gpus: null # null = all visible GPUs (see CUDA_VISIBLE_DEVICES); 1 = single GPU
   overwrite: False
   # Model paths, num_frames, height and width come from the inference section.
 
@@ -106,14 +107,14 @@ cache_data:
     # Seed of the per-video noise draw. A list writes one cache per seed to
     # <output_root>/seed<s>/<model>_fw_noised (videos are VAE-encoded once);
     # one int writes the single cache <output_root>/<model>_fw_noised.
-    gaussian_seed: [0, 1, 2, 3, 4]
-    noise_timesteps: [600]
+    gaussian_seed: [0]
+    noise_timesteps: [0, 100, 200, 300, 400, 500, 600, 700, 800, 900]
     # Transformer block indices.
-    layers: [9] # can be list of layer indices or 'all'
+    layers: all # can be list of layer indices or 'all'
     prompt: "" # null text
     # mean: (1920,) mean pooling over all tokens, 
     # spatial_mean: (3, 1920) mean pooling over the 12 temporal frames of latent with the spatial_pooling_stride.
-    activation_pooling: [spatial_mean]
+    activation_pooling: [mean, spatial_mean]
     spatial_pooling_stride : 4
 
   
@@ -123,7 +124,7 @@ cache_data:
     method: ife
     noise_level_steps : [0, 10, 20, 30, 40, 50, 60, 70, 80, 90]
     # Transformer block indices.
-    layers: [9] # can be list of layer indices or 'all'
+    layers: 'all' # can be list of layer indices or 'all'
     prompt: ""
     # mean: (1920,) mean pooling over all tokens, 
     # spatial_mean: (3, 1920) mean pooling over the 12 temporal frames of latent with the spatial_pooling_stride.
@@ -132,11 +133,12 @@ cache_data:
     
 
 preprocess_physion:
-  readout_data_root: /path/to/data/readout_data_physion
-  test_data_root: /path/to/data/test_data_physion
-  output_readout_data_root: /path/to/data/processed_physion_pp/readout_data
-  output_test_data_root: /path/to/data/processed_physion_pp/test_data
-  categories: ['mass_dominoes_pp', 'deform_clothhit_pp']
+  readout_data_root: D:\Studies\northeastern\Semester Materials\Fall 26\Multimodal Video\project\items\data\readout_data_physion
+  test_data_root: D:\Studies\northeastern\Semester Materials\Fall 26\Multimodal Video\project\items\data\test_data_physion
+  output_readout_data_root: D:\Studies\northeastern\Semester Materials\Fall 26\Multimodal Video\project\items\data\processed_physion_pp\readout_data
+  output_test_data_root: D:\Studies\northeastern\Semester Materials\Fall 26\Multimodal Video\project\items\data\processed_physion_pp\test_data
+  categories: ['mass_dominoes_pp', 'deform_clothhit_pp', 'bouncy_platform_pp', 'bouncy_wall_pp', 'deform_clothhang_pp',
+    'friction_cloth_pp', 'friction_collision_pp', 'friction_platform_pp', 'mass_collision_pp', 'mass_waterpush_pp']
   overwrite: False
 
 probe:

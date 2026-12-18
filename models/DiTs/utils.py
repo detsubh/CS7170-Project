@@ -12,7 +12,11 @@ from typing import Any, Dict, Optional, Sequence, Tuple
 
 import torch
 import yaml
-from diffusers import CogVideoXPipeline, CogVideoXTransformer3DModel
+from diffusers import (
+    CogVideoXDDIMScheduler,
+    CogVideoXPipeline,
+    CogVideoXTransformer3DModel,
+)
 
 
 logging.basicConfig(
@@ -261,7 +265,7 @@ def load_pipeline(
     if device == "cuda":
         if cpu_offload:
             # Sequential CPU offload reduces VRAM usage but is slower.
-            pipe.enable_sequential_cpu_offload()
+            pipe.enable_sequential_cpu_offload(gpu_id=torch.cuda.current_device())
             LOGGER.info("Enabled sequential CPU offload.")
         else:
             pipe.to(device)
@@ -286,6 +290,40 @@ def model_identity(config: InferenceConfig, model: str = DEFAULT_MODEL) -> Dict[
         }
 
     return {"model": model, "model_path": config.cvx_model_path}
+
+
+def model_dimensions(
+    config: InferenceConfig, model: str = DEFAULT_MODEL
+) -> Tuple[int, int]:
+    """
+    (number of Transformer blocks, num_train_timesteps) of a model, read from
+    its config files without loading any weights.
+    """
+    model = resolve_model(model)
+    identity = model_identity(config, model)
+
+    if model == VIDEO_REPA_2B:
+        transformer_config = CogVideoXTransformer3DModel.load_config(
+            identity["transformer_path"],
+            subfolder=identity["transformer_subfolder"] or None,
+            local_files_only=config.local_files_only,
+        )
+    else:
+        transformer_config = CogVideoXTransformer3DModel.load_config(
+            identity["model_path"],
+            subfolder="transformer",
+            local_files_only=config.local_files_only,
+        )
+
+    scheduler_config = CogVideoXDDIMScheduler.load_config(
+        identity["model_path"],
+        subfolder="scheduler",
+        local_files_only=config.local_files_only,
+    )
+
+    return int(transformer_config["num_layers"]), int(
+        scheduler_config["num_train_timesteps"]
+    )
 
 
 def text_encoder_path(config: InferenceConfig, model: str = DEFAULT_MODEL) -> str:

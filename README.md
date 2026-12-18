@@ -96,6 +96,10 @@ cd models/DiTs
 python cache_data.py
 ```
 
+With several GPUs visible, the videos are split across them (one model copy per
+GPU, all writing into the same output); set `num_gpus` or `CUDA_VISIBLE_DEVICES`
+to limit it.
+
 Run it once per model and mode:
 
 - `fw_noised`: Gaussian forward noising at `noise_timesteps`. With a list of
