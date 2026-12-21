@@ -12,8 +12,8 @@ fw_noised
     Transformer with label t. eps is one draw per video (generator seeded
     with gaussian_seed, reset per video), shared by all timesteps. Keys:
     t<t>_layer<l>_<pooling>. gaussian_seed may be a list: one complete cache
-    per seed, <output_root>/seed<s>/<model>_fw_noised/<split>, with each
-    video VAE-encoded once.
+    per seed, <output_root>/<model>_fw_noised/<seed>/<split>, with each video
+    VAE-encoded once.
 
 inv_noised
     DDIM inversion (recon.py's ife method) on an inversion_steps grid from
@@ -624,15 +624,15 @@ CacheVariant = Tuple[Path, Dict[str, Any]]
 def output_dir_for(config: Dict[str, Any], seed: Optional[int] = None) -> Path:
     """
     <output_root>/<model>_<mode>: one model's cache root for one mode, or
-    <output_root>/seed<seed>/<model>_<mode> for one seed of a multi-seed
-    fw_noised run.
+    <output_root>/<model>_<mode>/<seed> for one seed of a multi-seed fw_noised
+    run.
     """
-    root = Path(config["output_root"])
+    root = Path(config["output_root"]) / f"{model_of(config)}_{config['mode']}"
 
     if seed is not None:
-        root = root / f"seed{int(seed)}"
+        root = root / str(int(seed))
 
-    return root / f"{model_of(config)}_{config['mode']}"
+    return root
 
 
 def prepare_cache_dir(
@@ -967,7 +967,8 @@ def build_forward_variants(
 ) -> List[CacheVariant]:
     """
     The forward-noising caches of a run: one per seed of a gaussian_seed
-    list (under seed<s>/), or the single cache of one int seed.
+    list (under <model>_fw_noised/<seed>/), or the single cache of one int
+    seed.
     """
     seeds, per_seed = resolve_gaussian_seeds(config.get("gaussian_seed", 0))
 

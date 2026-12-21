@@ -6,8 +6,8 @@ does a probe trained on one noise draw still work on another? Settings:
 seed_probe section of args.yaml (dataset fixed to phys2, noising to fw_noised).
 
 Caches come from cache_data.py (fw_noised, list of gaussian_seed values):
-<train_root>/seed<s>/<model>_fw_noised/Main for every seed<s> folder (or only
-seed_probe.data.seeds); all must share settings apart from gaussian_seed.
+<train_root>/<model>_fw_noised/<seed>/Main for every numeric seed folder (or
+only seed_probe.data.seeds); all must share settings apart from gaussian_seed.
 Both experiments use cv_folds-fold (default 4) cross-validation by scene:
 
     same_seed   train and test on seed s
@@ -66,7 +66,6 @@ from probe import (
     append_rows,
     as_list,
     compute_metrics,
-    find_cache_root,
     kfold_by_scene,
     load_cache_metadata,
     load_intphys2_metadata,
@@ -88,7 +87,7 @@ NOISING = "forward"
 # Fixed for this script; seed_probe.data may not change them.
 FIXED_SETTINGS = {"dataset": PHYS2, "mode": MODE}
 
-SEED_DIR_PATTERN = re.compile(r"^seed(\d+)$", re.IGNORECASE)
+SEED_DIR_PATTERN = re.compile(r"^(\d+)$")
 
 SAME, CROSS = "same_seed", "cross_seed"
 EXPERIMENTS = (SAME, CROSS)
@@ -171,19 +170,28 @@ def load_seed_probe_config(path: Union[str, Path] = CONFIG_PATH) -> Dict[str, An
 
 def discover_seed_caches(config: Dict[str, Any]) -> SeedCaches:
     """
-    {seed: (cache folder <model>_fw_noised, its Main cache_config.json)} of
-    every seed<s> folder under train_root (only config["seeds"] if set). Each
-    cache must be a forward-noising cache of its folder's seed, and all must
-    share every other setting.
+    {seed: (seed cache folder, its Main cache_config.json)} for every numeric
+    seed folder under the model's fw_noised cache (only config["seeds"] if
+    set). Each cache must match its folder's seed and share every other
+    setting.
     """
     root = Path(config["train_root"])
 
     if not root.is_dir():
         raise FileNotFoundError(f"{SECTION}.data.train_root {root} does not exist.")
 
+    cache_name = f"{config['model']}_{MODE}"
+    cache_root = root if root.name.lower() == cache_name.lower() else root / cache_name
+
+    if not cache_root.is_dir():
+        raise FileNotFoundError(
+            f"No {cache_name} cache under {root}; expected "
+            f"{root / cache_name}."
+        )
+
     found = {}
 
-    for path in sorted(root.iterdir()):
+    for path in sorted(cache_root.iterdir()):
         match = SEED_DIR_PATTERN.match(path.name)
 
         if path.is_dir() and match:
@@ -194,7 +202,7 @@ def discover_seed_caches(config: Dict[str, Any]) -> SeedCaches:
 
         if missing:
             raise FileNotFoundError(
-                f"No seed folders for seeds {missing} under {root} (found "
+                f"No seed folders for seeds {missing} under {cache_root} (found "
                 f"{sorted(found) or 'none'})."
             )
 
@@ -202,8 +210,8 @@ def discover_seed_caches(config: Dict[str, Any]) -> SeedCaches:
 
     if not found:
         raise FileNotFoundError(
-            f"No seed<s> folders under {root}; cache them with cache_data.py "
-            "(fw_noised with a list of gaussian_seed values)."
+            f"No numeric seed folders under {cache_root}; cache them with "
+            "cache_data.py (fw_noised with a list of gaussian_seed values)."
         )
 
     # With a shared metadata.csv, a cache needs only its config and videos.
@@ -211,24 +219,28 @@ def discover_seed_caches(config: Dict[str, Any]) -> SeedCaches:
     caches: SeedCaches = {}
 
     for seed, seed_dir in sorted(found.items()):
-        cache_root = find_cache_root(seed_dir, config, PHYS2_SPLIT, marker=marker)
+        if not (seed_dir / PHYS2_SPLIT / marker).is_file():
+            raise FileNotFoundError(
+                f"Seed cache {seed_dir} is missing "
+                f"{PHYS2_SPLIT}/{marker}."
+            )
 
-        with open(cache_root / PHYS2_SPLIT / CONFIG_FILE, "r", encoding="utf-8") as file:
+        with open(seed_dir / PHYS2_SPLIT / CONFIG_FILE, "r", encoding="utf-8") as file:
             cache_config = json.load(file)
 
         if cache_config.get("noising") != NOISING:
             raise ValueError(
-                f"{cache_root} is not a forward-noising cache (noising "
+                f"{seed_dir} is not a forward-noising cache (noising "
                 f"{cache_config.get('noising')!r})."
             )
 
         if int(cache_config.get("gaussian_seed", seed)) != seed:
             raise ValueError(
-                f"{cache_root} is in {seed_dir.name} but was cached with "
+                f"{seed_dir} is in seed folder {seed_dir.name} but was cached with "
                 f"gaussian_seed {cache_config['gaussian_seed']}."
             )
 
-        caches[seed] = (cache_root, cache_config)
+        caches[seed] = (seed_dir, cache_config)
 
     def settings(cache_config: Dict[str, Any]) -> Dict[str, Any]:
         return {

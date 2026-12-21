@@ -105,7 +105,7 @@ cache_data:
 
   fw_noised:
     # Seed of the per-video noise draw. A list writes one cache per seed to
-    # <output_root>/seed<s>/<model>_fw_noised (videos are VAE-encoded once);
+    # <output_root>/<model>_fw_noised/<seed> (videos are VAE-encoded once);
     # one int writes the single cache <output_root>/<model>_fw_noised.
     gaussian_seed: [0]
     noise_timesteps: [0, 100, 200, 300, 400, 500, 600, 700, 800, 900]
@@ -174,9 +174,12 @@ probe:
 seed_probe:
   data:
     model: ['CogVideoX-2b'] #should be only from the list ['CogVideoX-2b', 'Video-repa-2b']
-    # Holds one seed<s>/<model>_fw_noised cache per noise seed (cache_data.py with a list of gaussian_seed).
-    train_root: /path/to/cache/phys2/fw_noised_seeds
-    # Seeds to probe; null uses every seed<s> folder under train_root.
+    # Holds one <model>_fw_noised/<seed> cache per noise seed (cache_data.py
+    # with a list of gaussian_seed). Set to cache_data.output_root or directly
+    # to one model's <model>_fw_noised folder.
+    train_root: /path/to/cache/phys2
+    # Seeds to probe; null uses every numeric seed folder under that model's
+    # cache.
     seeds: null
     intphy2_metadata_path: /path/to/cache/phys2/metadata.csv
     result_output_root: /path/to/probe_results/fw_noised_seeds
