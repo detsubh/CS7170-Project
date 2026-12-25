@@ -2,7 +2,7 @@
 
 """
 Trajectory accuracy of DDIM inversion methods for CogVideoX. Mode is set by
-`mode` in the `recon` section of args.yaml:
+`mode` in the `DiT.recon` section of the root args.yaml:
 
 true_traj
     Reference trajectory per video (paired with its caption by index): naive
@@ -50,11 +50,11 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 import torch
-import yaml
 from diffusers.utils import export_to_video
 from diffusers.utils.torch_utils import randn_tensor
 from tqdm.auto import tqdm
 
+from config import section
 from models.DiTs.diffusion import (
     encode_text,
     encode_video,
@@ -810,8 +810,7 @@ def log_summary(summary: Dict[str, List[Dict[str, Any]]], reconstruct: bool):
 
 
 def main():
-    with open(DEFAULT_CONFIG_PATH, "r", encoding="utf-8") as f:
-        config = yaml.safe_load(f)["recon"]
+    config = section("recon", "DiT", DEFAULT_CONFIG_PATH)
 
     if len(config["captions"]) != len(config["video_paths"]):
         raise ValueError(

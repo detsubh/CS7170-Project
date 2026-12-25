@@ -99,6 +99,11 @@ def forward_activation_key(timestep: int, layer: int, pooling: str) -> str:
     return f"t{int(timestep)}_layer{int(layer)}_{pooling}"
 
 
+def encoder_activation_key(layer: int, pooling: str) -> str:
+    """Key of one (layer, pooling) activation of a clean-video encoder cache (VideoMAEv2, V-JEPA)."""
+    return f"layer{int(layer)}_{pooling}"
+
+
 # cache_config.json noising -> (its noise-level list, its key function).
 NOISINGS = {
     "forward": ("noise_timesteps", forward_activation_key),

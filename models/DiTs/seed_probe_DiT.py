@@ -3,7 +3,8 @@
 """
 Same-seed vs cross-seed linear probing of forward-noised IntPhys2 activations:
 does a probe trained on one noise draw still work on another? Settings:
-seed_probe section of args.yaml (dataset fixed to phys2, noising to fw_noised).
+DiT.seed_probe section of the root args.yaml (dataset fixed to phys2, noising
+to fw_noised).
 
 Caches come from cache_data.py (fw_noised, list of gaussian_seed values):
 <train_root>/<model>_fw_noised/<seed>/Main for every numeric seed folder (or
@@ -54,9 +55,9 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 import numpy as np
 import pandas as pd
 import torch
-import yaml
 
-from probe_DiT import (
+from config import section
+from probe import (
     CONFIG_FILE,
     CONFIG_PATH,
     INTPHYS2_METADATA_KEY,
@@ -66,6 +67,7 @@ from probe_DiT import (
     append_rows,
     as_list,
     compute_metrics,
+    dataset_config,
     kfold_by_scene,
     load_cache_metadata,
     load_intphys2_metadata,
@@ -138,8 +140,7 @@ def load_seed_probe_config(path: Union[str, Path] = CONFIG_PATH) -> Dict[str, An
     section with dataset phys2 and mode fw_noised fixed. seeds is a sorted
     list of seeds, or None for every seed folder under train_root.
     """
-    with open(path, "r", encoding="utf-8") as file:
-        data = (yaml.safe_load(file)[SECTION] or {}).get("data") or {}
+    data = section(SECTION, "DiT", path).get("data") or {}
 
     ignored = sorted(key for key in FIXED_SETTINGS if key in data)
 
@@ -151,7 +152,10 @@ def load_seed_probe_config(path: Union[str, Path] = CONFIG_PATH) -> Dict[str, An
             FIXED_SETTINGS,
         )
 
-    config = load_probe_config(path, section=SECTION, overrides=FIXED_SETTINGS)
+    config = dataset_config(
+        load_probe_config(path, section=SECTION, overrides=FIXED_SETTINGS, family="DiT"),
+        PHYS2,
+    )
 
     for key in ("train_root", "result_output_root"):
         if not config.get(key):

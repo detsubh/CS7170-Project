@@ -1,0 +1,389 @@
+# Settings of every script (read through config.py).
+#
+#   selected_model   the model cache_data.py and probe.py run.
+#   common sections  preprocess_physion, cache_data, probe: shared by all models.
+#   model sections   DiT, videomae, vjepa1: each model's own sections, plus, under
+#                    a common section's name, the values that differ for it. These
+#                    are deep-merged over the common section (model values win).
+
+# DiT (CogVideoX-2b / VideoREPA-2b), videomae (VideoMAEv2), or vjepa1 (V-JEPA);
+# a list runs them in turn, e.g. [videomae, vjepa1].
+selected_model: videomae
+
+
+# ============================================================================
+# Common sections
+# ============================================================================
+
+preprocess_physion:
+  readout_data_root: D:\Studies\northeastern\Semester Materials\Fall 26\Multimodal Video\project\items\data\readout_data_physion
+  test_data_root: D:\Studies\northeastern\Semester Materials\Fall 26\Multimodal Video\project\items\data\test_data_physion
+  output_readout_data_root: D:\Studies\northeastern\Semester Materials\Fall 26\Multimodal Video\project\items\data\processed_physion_pp\readout_data
+  output_test_data_root: D:\Studies\northeastern\Semester Materials\Fall 26\Multimodal Video\project\items\data\processed_physion_pp\test_data
+  categories: ['mass_dominoes_pp', 'deform_clothhit_pp', 'bouncy_platform_pp', 'bouncy_wall_pp', 'deform_clothhang_pp',
+    'friction_cloth_pp', 'friction_collision_pp', 'friction_platform_pp', 'mass_collision_pp', 'mass_waterpush_pp']
+  overwrite: False
+
+
+cache_data:
+  dataset: 'phys2' # can take values 'physion_pp' or 'phys2'
+
+  # phys2: IntPhys2 directory holding <split>/metadata.csv.
+  # physion_pp: output of preprocess_physion.py, holding readout_data/ and test_data/.
+  #data_root: /courses/CS7170.202710/students/de.t/data/processed_physion_pp/processed_physion_pp_splits/part1
+  data_root: /courses/CS7170.202710/students/de.t/data/phys2
+  # phys2 only: Main or Debug (HeldOut has no labels).
+  split: Main
+  # Caches are written to <output_root>/<cache folder>/<split>; the folder is
+  # VideoMAEv2, VJEPA1, or <model>_<mode> for the DiTs.
+  output_root: /scratch/de.t/7170/cached_data/phys2/
+
+  batch_size: 4
+  num_workers: 2 # DataLoader workers that decode and preprocess videos
+  overwrite: False
+
+  # Transformer / encoder block indices.
+  layers: all # can be list of layer indices or 'all'
+  # mean: (hidden,) mean pooling over all tokens.
+  # spatial_mean: (chunks, hidden) mean pooling over each chunk of
+  #   spatial_pooling_stride temporal tokens (stride set per model below) and space.
+  activation_pooling: [mean, spatial_mean]
+
+
+probe:
+  data:
+    # One dataset or a list, probed in turn.
+    dataset: ['physion_pp', 'phys2']
+    # Each model sets physion_root / phys2_root (the cache root of that dataset,
+    # searched for the model's cache folder).
+    intphy2_metadata_path: null # phys2 only: one shared metadata.csv (raw IntPhys2 or cache format) instead of the cache's Main/metadata.csv
+    result_output_root: /courses/CS7170.202710/students/de.t/items/probe_results/
+    cv_folds: 4 # number of cross-validation folds to be used only with phys2 dataset
+    cv_seed: 42 # seed for the phys2 cross-validation folds and early-stopping validation split (unused for physion_pp)
+  train:
+    epochs: 200
+    batch_size: 16
+    num_workers: 2
+    overwrite: False
+    optimizer: Adam
+    learning_rate: 0.0001
+    standardize: True
+    # ---- early stopping (patience: null trains every probe for all epochs, no validation set)
+    # phys2 holds out val_fraction (default 0.2) of each fold's training scenes as the validation split.
+    tolerance: 0.001 # minimum absolute change of metric that counts as an improvement
+    patience: 20 # epochs without improvement before training stops
+    metric: 'auroc' # loss|accuracy|precision|recall|f1|auroc (lower is better only for loss); scored on the validation split for phys2, on the test set for physion_pp (trained on all of readout_data)
+    select_best: True # True: report the best epoch's probe; False: the probe of the epoch training stopped at
+  metrics: ['accuracy', 'f1', 'auroc']
+
+
+# ============================================================================
+# DiT: CogVideoX-2b and VideoREPA-2b
+# ============================================================================
+
+DiT:
+  # Model and generation settings shared by inference.py, get_activations.py,
+  # reconstruct_DiT.py and cache_data.py (read by utils.load_inference_config).
+  inference:
+    # Text prompt used to generate the video (inference.py). Sample prompt
+    prompt: >
+      A panda, dressed in a small, red jacket and a tiny hat, sits on a wooden stool in a serene bamboo forest.
+      The panda's fluffy paws strum a miniature acoustic guitar, producing soft, melodic tunes. Nearby, a few other
+      pandas gather, watching curiously and some clapping in rhythm. Sunlight filters through the tall bamboo,
+      casting a gentle glow on the scene. The panda's face is expressive, showing concentration and joy as it plays.
+      The background includes a small, flowing stream and vibrant green foliage, enhancing the peaceful and magical
+      atmosphere of this unique musical performance.
+    # Input video for get_activations.py (ignored by inference.py, which
+    # runs text-to-video). Can be overridden with --video_path.
+    video_path: ""
+    # Path for the generated MP4 video. Empty means ./output.mp4.
+    result_path: "./output.mp4"
+
+    # Hugging Face model ID or local model directory,
+    # e.g. THUDM/CogVideoX-2b or ./models/CogVideoX-2b
+    cvx_model_path: THUDM/CogVideoX-2b
+    video_repa_base_model_path: zai-org/CogVideoX-2b
+    # Fine-tuned VideoREPA-2B transformer: Hugging Face model ID or local
+    # directory, plus the subfolder that holds config.json and the weights.
+    #   Hub:                    aHapBean/VideoREPA      + VideoREPA_2B/transformer
+    #   huggingface-cli to dir: ./ckpt/VideoREPA        + VideoREPA_2B/transformer
+    #   README layout:          ./ckpt/cogvideox-2b-infer + transformer
+    video_repa_transformer_path: aHapBean/VideoREPA
+    video_repa_transformer_subfolder: VideoREPA_2B/transformer
+    dtype: float16
+    # 49 frames at 720 x 480 is recommended for CogVideoX-2B.
+    # Don't change the number of frames unless you know what you're doing.
+    num_frames: 49
+    height: 480
+    width: 720
+    num_inference_steps: 50
+    guidance_scale: 1.0
+    seed: 42
+    fps: 8
+    # Do not access the network; require a local/cached model.
+    local_files_only: True
+    # Sequential CPU offloading uses less VRAM but is slower.
+    # Set to false to keep the whole pipeline on the GPU.
+    cpu_offload: False
+    # Print the Transformer block structure before inference.
+    print_model_structure: False
+
+  # get_activations.py: noise one video to a timestep and save block outputs.
+  get_activations:
+    features_dir: ./features
+    layers: [0, 5, 10, 15, 20, 25, 29]
+    timestep: 500
+    prompt: ""
+    seed: 42
+
+  recon:
+    # Videos and their captions, paired by index.
+    video_paths :
+      - /path/to/videos/example.mp4
+
+    captions :
+      - In the video, a man and a woman are in a kitchen, preparing food together. The man is wearing a green apron and has glasses on, while the woman is wearing a red shirt and a green glove. They are standing in front of a stove, which has a pot on it. The kitchen is well-equipped with various appliances and utensils, including a sink, a refrigerator, and a bowl. The man is gesturing towards the woman, possibly giving her instructions or showing her how to do something. The woman is looking at the man, indicating that she is paying attention to what he is saying. The overall atmosphere of the video is one of collaboration and learning, as the two individuals work together to prepare a meal.
+
+    mode: approx_traj  # true_traj (build references) or approx_traj (compare methods)
+
+    # CFG is off for both inversion and reconstruction; must stay 1.0.
+    guidance_scale : 1.0
+
+    # ---- true_traj
+    # Naive DDIM inversion from t=0 to t=999. 1000 (or more) gives every
+    # training timestep: 999 steps, 1000 states.
+    true_trajectory_steps : 1000
+    true_trajectory_save_path: output/true_trajectory
+    # 1000 states of a 49-frame 480x720 latent: ~2.2 GB in float16, ~4.5 GB in float32.
+    true_trajectory_save_dtype : float16
+    # Skip videos whose reference file already exists.
+    overwrite_true_trajectory : False
+
+    # ---- approx_traj
+    approx_trajectory_steps : 100
+    approx_trajectory_save_path: output/approx_trajectory
+    # Any of: gaussian, euler, heun, fixed_point, ife.
+    methods : [fixed_point, ife]
+    # One fixed_point method per entry (iterations = NFE per step).
+    fixed_point_iterations : [2, 4]
+    # IFE first step: True uses the paper's Eq. 18 estimate, False feeds z_0.
+    ife_initial_estimate : True
+    # Seed of the single noise draw used by the gaussian method.
+    gaussian_seed : 0
+    # DDIM-sample each method's terminal latent on the same grid and score PSNR.
+    reconstruct_videos : True
+    save_recon_videos : True
+    # Also save each method's K+1 states (float16) per video.
+    save_approx_trajectories : False
+    # Model, resolution, frames, and fps settings come from the inference
+    # section (its guidance_scale is ignored).
+
+  # Merged over the common cache_data section.
+  cache_data:
+    mode: ['inv_noised', 'fw_noised'] # can take values 'inv_noised' or 'fw_noised'
+    model: ['CogVideoX-2b', 'Video-repa-2b'] # can take values 'Video-repa-2b' or 'CogVideoX-2b'
+    dataset : 'physion_pp' # can take values 'physion_pp' or 'phys2'
+
+    data_root: /courses/CS7170.202710/students/de.t/data/processed_physion_pp/processed_physion_pp_splits/part1
+    output_root: /courses/CS7170.202710/students/de.t/code/cached_data/physion_pp/
+    null_text_embedding_path: /courses/CS7170.202710/students/de.t/code/models/cvx/null_text_embedding.pt
+
+    batch_size: 1
+    num_gpus: null # null = all visible GPUs (see CUDA_VISIBLE_DEVICES); 1 = single GPU
+    # Model paths, num_frames, height and width come from the inference section.
+
+    fw_noised:
+      # Seed of the per-video noise draw. A list writes one cache per seed to
+      # <output_root>/<model>_fw_noised/<seed> (videos are VAE-encoded once);
+      # one int writes the single cache <output_root>/<model>_fw_noised.
+      gaussian_seed: [0]
+      noise_timesteps: [0, 100, 200, 300, 400, 500, 600, 700, 800, 900]
+      # Transformer block indices.
+      layers: all # can be list of layer indices or 'all'
+      prompt: "" # null text
+      # mean: (1920,) mean pooling over all tokens,
+      # spatial_mean: (3, 1920) mean pooling over the 12 temporal frames of latent with the spatial_pooling_stride.
+      activation_pooling: [mean, spatial_mean]
+      spatial_pooling_stride : 4
+
+    inv_noised:
+      #number of inversion steps till to reach complete gaussian noise (stride = 1000/inversion_steps)
+      inversion_steps : 100
+      method: ife
+      noise_level_steps : [0, 10, 20, 30, 40, 50, 60, 70, 80, 90]
+      # Transformer block indices.
+      layers: 'all' # can be list of layer indices or 'all'
+      prompt: ""
+      # mean: (1920,) mean pooling over all tokens,
+      # spatial_mean: (3, 1920) mean pooling over the 12 temporal frames of latent with the spatial_pooling_stride.
+      activation_pooling: [mean, spatial_mean]
+      spatial_pooling_stride : 4
+
+  # Merged over the common probe section.
+  probe:
+    data:
+      dataset: 'physion_pp'
+      mode: ['inv_noised', 'fw_noised']
+      model: ['CogVideoX-2b', 'Video-repa-2b'] #should be only from the list ['CogVideoX-2b', 'Video-repa-2b']
+      # Cache roots, searched for each <model>_<mode> folder.
+      physion_root: /courses/CS7170.202710/students/de.t/code/cached_data/physion_pp/
+      phys2_root: /path/to/cache/phys2/
+      intphy2_metadata_path: /path/to/cache/phys2/metadata.csv # phys2 only: one metadata.csv (raw IntPhys2 or cache format) for all models and modes, instead of each <model>_<mode>/Main/metadata.csv; null to use those
+      # fw_noised caches written per seed (<model>_fw_noised/<seed>/<split>, a gaussian_seed list in cache_data):
+      # the seed folder to probe; null works only when there is a single seed folder. Results files get a _seed<seed> suffix.
+      fw_seed: null
+
+  # seed_probe_DiT.py (standalone: not merged with the common probe section).
+  seed_probe:
+    data:
+      model: ['CogVideoX-2b'] #should be only from the list ['CogVideoX-2b', 'Video-repa-2b']
+      # Holds one <model>_fw_noised/<seed> cache per noise seed (cache_data.py
+      # with a list of gaussian_seed). Set to cache_data.output_root or directly
+      # to one model's <model>_fw_noised folder.
+      train_root: /path/to/cache/phys2
+      # Seeds to probe; null uses every numeric seed folder under that model's
+      # cache.
+      seeds: null
+      intphy2_metadata_path: /path/to/cache/phys2/metadata.csv
+      result_output_root: /path/to/probe_results/fw_noised_seeds
+      cv_folds: 4 # scene-grouped cross-validation folds, shared by every seed
+      cv_seed: 42 # seed for the cross-validation folds and the early-stopping validation split
+    train:
+      epochs: 200
+      batch_size: 16
+      num_workers: 2
+      overwrite: False
+      optimizer: Adam
+      learning_rate: 0.0001
+      standardize: True
+      # ---- early stopping (patience: null trains every probe for all epochs, no validation set)
+      # Holds out val_fraction (default 0.2) of each fold's training scenes (of the train seed) as the validation split.
+      tolerance: 0.001
+      patience: 20
+      metric: 'auroc' # loss|accuracy|precision|recall|f1|auroc (lower is better only for loss);
+      select_best: True # True: report the best epoch's probe; False: the probe of the epoch training stopped at
+    metrics: ['accuracy', 'auroc']
+
+
+# ============================================================================
+# videomae: VideoMAEv2
+# ============================================================================
+
+videomae:
+  # Model and preprocessing settings shared by get_activations.py and
+  # cache_data.py (read by utils.load_model_config).
+  model:
+    # VideoREPA's frozen teacher: VideoMAEv2 ViT-B distilled from the
+    # K710-fine-tuned ViT-g (VideoMAEv2 MODEL_ZOO.md, "Distillation"):
+    # https://huggingface.co/OpenGVLab/VideoMAE2/resolve/main/distill/vit_b_k710_dl_from_giant.pth
+    checkpoint_path: /courses/CS7170.202710/students/de.t/code/models/vit_b_k710_dl_from_giant.pth
+    # vit_base (12 blocks, hidden 768) for the checkpoint above.
+    arch: vit_base
+    # The checkpoint is float32. Falls back to float32 on CPU.
+    dtype: float32
+
+    # Input protocol. The defaults reproduce how VideoREPA feeds its teacher:
+    # the 49 CogVideoX frames minus the first (48), at 160 x 240, giving a
+    # 24 x 10 x 15 = 3600 token grid whose 24 temporal tokens map 2:1 onto
+    # CogVideoX's latent frames 1-12. The position embeddings are interpolated
+    # from the 16 x 224 x 224 pretraining shape, as in VideoREPA.
+    #
+    # Native VideoMAEv2 protocol instead (no interpolation, 8 x 14 x 14):
+    #   num_frames: 16, drop_first_frame: False, height: 224, width: 224
+    num_frames: 49
+    drop_first_frame: True
+    height: 160
+    width: 240
+    # resize: squash the full frame to height x width, keeping the whole
+    #   field of view (like the DiT scripts and VideoREPA).
+    # center_crop: scale to cover height x width, then center crop.
+    resize_mode: resize
+    # Log the encoder block structure after loading.
+    print_model_structure: False
+
+  get_activations:
+    # Input video. Can be overridden with --video_path.
+    video_path: ""
+    # Writes features_dir/layer_XX.pt (full (batch, tokens, 768) block outputs).
+    features_dir: ./features
+    # Encoder block indices (ViT-B: 0-11) or 'all'. Block 11 is the layer
+    # VideoREPA aligns CogVideoX's layer 18 to.
+    layers: all
+
+  # Merged over the common cache_data section. Cache: <output_root>/VideoMAEv2/<split>.
+  cache_data:
+    # mean: (768,) over all 3600 tokens. spatial_mean: (3, 768); with stride 8
+    # the chunks of the 24 temporal tokens cover the same frames as the DiT
+    # spatial_mean chunks (CogVideoX latent frames 1-12 in 4s).
+    spatial_pooling_stride: 8
+
+  # Merged over the common probe section.
+  probe:
+    data:
+      # Searched for the VideoMAEv2 cache folder (the root itself, a direct
+      # subfolder, or a unique folder at any depth).
+      physion_root: /scratch/de.t/7170/cached_data/physion_pp/videoMAE2/VideoMAEv2/
+      phys2_root: /scratch/de.t/7170/cached_data/phys2/VideoMAEv2/
+
+
+# ============================================================================
+# vjepa1: V-JEPA (v1)
+# ============================================================================
+
+vjepa1:
+  # Model and preprocessing settings shared by get_activations.py and
+  # cache_data.py (read by utils.load_model_config).
+  model:
+    # The encoder definition is vendored in models/vjepa1/core/
+    # (core.models.vision_transformer, from https://github.com/facebookresearch/jepa's
+    # src/; see core/LICENSE).
+    # Pretrained V-JEPA checkpoint (download from the jepa README):
+    #   https://dl.fbaipublicfiles.com/jepa/vitl16/vitl16.pth.tar          (arch: vit_large, 224 px)
+    #   https://dl.fbaipublicfiles.com/jepa/vith16/vith16.pth.tar          (arch: vit_huge,  224 px)
+    #   https://dl.fbaipublicfiles.com/jepa/vith16-384/vith16-384.pth.tar  (arch: vit_huge,  384 px)
+    checkpoint_path: /courses/CS7170.202710/students/de.t/code/models/vitl16.pth.tar
+    # vit_large (24 blocks, hidden 1024) or vit_huge (32 blocks, hidden 1280).
+    arch: vit_large
+    # Encoder weights inside the checkpoint. The jepa evals use the EMA
+    # target encoder.
+    checkpoint_key: target_encoder
+    # V-JEPA was trained with bfloat16 mixed precision. Falls back to float32 on CPU.
+    dtype: bfloat16
+    # Frames sampled uniformly per video (divisible by 2). The checkpoints are
+    # trained on 16-frame clips; 16 frames at 224 px is 8 x 14 x 14 = 1568
+    # tokens. Other values run (the positional embedding is interpolated) but
+    # are out of distribution.
+    num_frames: 16
+    # Square input side in pixels (divisible by 16). 224, or 384 for vith16-384.
+    resolution: 224
+    # resize: squash the full frame to resolution x resolution, keeping the
+    #   whole field of view (like the DiT scripts).
+    # center_crop: the jepa eval transform (short side to resolution * 256/224,
+    #   then center crop), which cuts off the frame edges.
+    resize_mode: resize
+    # Log the encoder block structure after loading.
+    print_model_structure: False
+
+  get_activations:
+    # Input video. Can be overridden with --video_path.
+    video_path: ""
+    # Writes features_dir/layer_XX.pt (full (batch, tokens, hidden) block outputs).
+    features_dir: ./features
+    # Encoder block indices (ViT-L: 0-23, ViT-H: 0-31) or 'all'.
+    layers: all
+
+  # Merged over the common cache_data section. Cache: <output_root>/VJEPA1/<split>.
+  cache_data:
+    # mean: (1024,) over all 1568 tokens (ViT-L). spatial_mean: (2, 1024), the
+    # 8 temporal tokens in 2 halves (stride 4).
+    spatial_pooling_stride: 4
+
+  # Merged over the common probe section.
+  probe:
+    data:
+      # Searched for the VJEPA1 cache folder (the root itself, a direct
+      # subfolder, or a unique folder at any depth).
+      physion_root: /scratch/de.t/7170/cached_data/physion_pp/VJEPA1/
+      phys2_root: /scratch/de.t/7170/cached_data/phys2/VJEPA1/
+    train:
+      num_workers: 1

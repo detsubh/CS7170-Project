@@ -17,6 +17,8 @@ from typing import Any, Dict, List, Sequence, Tuple, Union
 import torch
 import yaml
 
+from config import ARGS_PATH, section
+
 
 logging.basicConfig(
     level=logging.INFO,
@@ -25,7 +27,9 @@ logging.basicConfig(
 
 LOGGER = logging.getLogger("vjepa1")
 
-DEFAULT_CONFIG_PATH = Path(__file__).with_name("args.yaml")
+# Settings: the vjepa1 section of the root args.yaml (config.py).
+DEFAULT_CONFIG_PATH = ARGS_PATH
+FAMILY = "vjepa1"
 
 # Names the cache folder (<output_root>/<MODEL_NAME>/<split>) and the probe
 # results files.
@@ -111,9 +115,8 @@ def load_model_config(config_path: str) -> ModelConfig:
     Build a ModelConfig from the model section of the YAML, plus
     get_activations.video_path. Missing keys keep their defaults.
     """
-    data = load_yaml(config_path)
-    settings = dict(data.get("model") or {})
-    video_path = (data.get("get_activations") or {}).get("video_path")
+    settings = section("model", FAMILY, config_path)
+    video_path = section("get_activations", FAMILY, config_path).get("video_path")
 
     if "video_path" in settings:
         raise ValueError(
@@ -139,7 +142,7 @@ def load_model_config(config_path: str) -> ModelConfig:
 
 def load_activation_config(config_path: str) -> ActivationConfig:
     """Build an ActivationConfig from the get_activations section of the YAML."""
-    settings = load_yaml(config_path).get("get_activations") or {}
+    settings = section("get_activations", FAMILY, config_path)
     return _build(ActivationConfig, settings, "get_activations", config_path)
 
 

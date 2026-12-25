@@ -12,6 +12,8 @@ from typing import Any, Dict, Optional, Sequence, Tuple
 
 import torch
 import yaml
+
+from config import ARGS_PATH, section
 from diffusers import (
     CogVideoXDDIMScheduler,
     CogVideoXPipeline,
@@ -26,9 +28,10 @@ logging.basicConfig(
 
 LOGGER = logging.getLogger("cogvideox")
 
-# Every script's settings live in one file; the model and generation settings
-# are its inference section.
-DEFAULT_CONFIG_PATH = Path(__file__).with_name("args.yaml")
+# Every script's settings live in the root args.yaml (config.py); the model
+# and generation settings are its DiT.inference section.
+DEFAULT_CONFIG_PATH = ARGS_PATH
+FAMILY = "DiT"
 INFERENCE_SECTION = "inference"
 
 # Models load_config_pipeline can load. VideoREPA-2b is CogVideoX-2b with a
@@ -103,8 +106,7 @@ def load_inference_config(
     video) and the InferenceConfig settings. Keys missing from it keep their
     defaults.
     """
-    data = load_yaml(config_path)
-    settings = dict(data.get(INFERENCE_SECTION) or {})
+    settings = section(INFERENCE_SECTION, FAMILY, config_path)
 
     prompt = settings.pop("prompt", None)
     result_path = settings.pop("result_path", None)

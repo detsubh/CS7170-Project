@@ -5,8 +5,9 @@ CogVideoX-2B Transformer activations for an input video: the video is
 VAE-encoded, noised to a diffusion timestep, passed once through the
 Transformer, and the outputs of the selected blocks are recorded.
 
-Model settings and inference.video_path come from args.yaml; activation
-settings (features_dir, layers, timestep, prompt, seed) from act_args.yaml.
+Model settings and inference.video_path come from the DiT.inference section
+of the root args.yaml; activation settings (features_dir, layers, timestep,
+prompt, seed) from its DiT.get_activations section.
 
     python get_activations.py --video_path ./clip.mp4
 
@@ -26,18 +27,21 @@ import torch
 
 from models.DiTs.diffusion import add_noise, encode_text, encode_video, get_rotary_emb
 from models.DiTs.inference import build_arg_parser as build_inference_arg_parser
+from config import section
 from models.DiTs.utils import (
+    DEFAULT_CONFIG_PATH,
     LOGGER,
     load_config_pipeline,
     load_inference_config,
-    load_yaml,
     make_generator,
     print_transformer_structure,
 )
 from models.DiTs.video_processing import load_video_tensor, preprocess_video
 
 
-DEFAULT_ACT_CONFIG_PATH = Path(__file__).with_name("act_args.yaml")
+# The DiT.get_activations section of the root args.yaml.
+DEFAULT_ACT_CONFIG_PATH = DEFAULT_CONFIG_PATH
+ACT_SECTION = "get_activations"
 
 
 @dataclass
@@ -54,15 +58,15 @@ class ActivationConfig:
 
 
 def load_activation_config(config_path: str) -> ActivationConfig:
-    """Build an ActivationConfig from the activations section of the YAML."""
-    settings = load_yaml(config_path).get("activations") or {}
+    """Build an ActivationConfig from the DiT.get_activations section of the YAML."""
+    settings = section(ACT_SECTION, "DiT", config_path)
 
     allowed = {config_field.name for config_field in fields(ActivationConfig)}
     unknown = sorted(set(settings) - allowed)
 
     if unknown:
         raise ValueError(
-            f"Unknown keys in the 'activations' section of {config_path}: "
+            f"Unknown keys in the 'DiT.get_activations' section of {config_path}: "
             f"{', '.join(unknown)}"
         )
 
@@ -70,7 +74,7 @@ def load_activation_config(config_path: str) -> ActivationConfig:
 
     if not isinstance(config.layers, list) or not config.layers:
         raise ValueError(
-            f"activations.layers in {config_path} must be a non-empty list "
+            f"DiT.get_activations.layers in {config_path} must be a non-empty list "
             "of block indices."
         )
 
@@ -427,7 +431,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--act_config",
         type=str,
         default=str(DEFAULT_ACT_CONFIG_PATH),
-        help="Path to the activation-extraction YAML config.",
+        help="Path to the YAML config whose DiT.get_activations section is used.",
     )
 
     parser.add_argument(

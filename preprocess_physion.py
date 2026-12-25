@@ -3,7 +3,7 @@
 """
 Copy the RGB videos of selected Physion++ categories from the raw readout and
 test downloads into one flat folder per category, with a labels/timing CSV.
-Settings: the preprocess_physion section of models/DiTs/args.yaml.
+Settings: the preprocess_physion section of args.yaml (config.py).
 
 Source (raw download):
     <readout_data_root>/readout_data_v1/<category>/<sub>/NNNN_img.mp4, NNNN.pkl
@@ -34,10 +34,11 @@ import pickle
 import shutil
 from pathlib import Path
 
-import yaml
 from tqdm import tqdm
 
-CONFIG_PATH = Path(__file__).resolve().parent / "models" / "DiTs" / "args.yaml"
+from config import ARGS_PATH, section
+
+CONFIG_PATH = ARGS_PATH
 READOUT_SUBDIR = "readout_data_v1"
 TEST_SUBDIR = "testdata_v1"
 TIMING_KEYS = (
@@ -48,8 +49,7 @@ TIMING_KEYS = (
 
 
 def load_config():
-    with open(CONFIG_PATH, "r") as f:
-        return yaml.safe_load(f)["preprocess_physion"]
+    return section("preprocess_physion", path=CONFIG_PATH)
 
 
 def read_static(pkl_path):
