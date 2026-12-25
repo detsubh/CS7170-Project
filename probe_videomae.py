@@ -2,26 +2,28 @@
 
 """
 Train linear probes that predict possible (1) vs. impossible (0) videos from
-the pooled activations cached by cache_data.py (format in data.py). Settings:
-probe section of args.yaml.
+the pooled VideoMAEv2 activations cached by cache_data.py (keys
+layer<l>_<pooling>). Adapted from models/DiTs/probe.py, without noise levels.
+Settings: probe section of args.yaml.
 
-probe.data.model and probe.data.mode are lists; every (model, mode) pair is
-probed from its <model>_<mode> cache. A failing pair is logged, the others
-still run, and the script exits with an error listing the failures.
+One probe is trained, independently, per (layer, pooling) of the cache.
+spatial_mean activations (3, 768) are flattened to (2304,). With standardize
+(default True), features use the train set's mean and std.
 
-One probe is trained, independently, per (noise level, layer, pooling) of the
-cache. spatial_mean activations (3, 1920) are flattened to (5760,). With
-standardize (default True), features use the train set's mean and std.
-
-Data: the cache folder <model>_<mode> is searched under train_root and
-test_root (the root, a direct subfolder, or a unique folder at any depth).
-    phys2       <model>_<mode>/Main, cv_folds-fold (default 4)
+Datasets: probe.data.dataset is one dataset or a list of them; each is
+probed in turn, with its own settings below and its own results. A failing
+dataset is logged, the others still run, and the script exits with an error
+listing the failures. The VideoMAEv2 cache folder is searched under the
+dataset's root (the root itself, a direct subfolder, or a unique folder at
+any depth):
+    phys2       phys2_root: VideoMAEv2/Main, cv_folds-fold (default 4)
                 cross-validation grouped by scene (data.kfold_by_scene,
-                shuffled with cv_seed); test_root unused. With
-                intphy2_metadata_path set, videos come from that shared
-                metadata.csv instead of each cache's Main/metadata.csv.
-    physion_pp  train on <model>_<mode>/readout_data (train_root), test on
-                test_data (test_root); a single fold.
+                shuffled with cv_seed). With intphy2_metadata_path set,
+                videos come from that shared metadata.csv instead of the
+                cache's Main/metadata.csv.
+    physion_pp  physion_root: train on VideoMAEv2/readout_data, test on
+                VideoMAEv2/test_data; a single fold.
+train_root / test_root, if set, are used for a dataset without its own root.
 
 Early stopping (patience, metric, tolerance, select_best, val_fraction):
 with patience set, each epoch scores metric on a monitored set, and training
@@ -38,8 +40,8 @@ three macro-averaged) and cross-entropy are computed per fold on train,
 validation, and test sets, and on test per condition (category for
 Physion++).
 
-Output, one CSV per (model, mode): <result_output_root>/<dataset>/
-probe_metrics_<model>_<mode>.csv, one row per probe, metrics averaged over
+Output: <result_output_root>/<dataset>/probe_metrics_VideoMAEv2.csv, one
+row per probe, metrics averaged over
 folds (*_std = population std over folds), plus num_train/val/test,
 epochs_trained, best_epoch, and the early-stopping settings. A row is
 appended when all its folds finish; with overwrite False, finished probes are
@@ -53,10 +55,10 @@ surprise = z(impossible) - z(possible) (rel_surprise_logit) and
 sigmoid(z_imp) - sigmoid(z_pos) (rel_surprise_sigmoid, in [-1, 1]); positive
 means the impossible video is more surprising. A scene's value is the mean
 over its pairs. Written next to the metrics file:
-    relative_surprise_<model>_<mode>.csv         per probe: mean over each
+    relative_surprise_VideoMAEv2.csv         per probe: mean over each
         fold's scenes, then over folds (*_std), overall and per condition;
         num_scenes = SceneIndex scored.
-    relative_surprise_scenes_<model>_<mode>.csv  per probe and SceneIndex:
+    relative_surprise_scenes_VideoMAEv2.csv  per probe and SceneIndex:
         fold, scene, condition, num_pairs, relative surprise.
 Surprise rows are written just before the probe's metrics row; on resume,
 those of probes missing from the metrics file are dropped.
@@ -65,7 +67,6 @@ those of probes missing from the metrics file are dropped.
 """
 
 import json
-import sys
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
@@ -77,16 +78,11 @@ import yaml
 from torch import nn
 from torch.utils.data import DataLoader, Dataset
 
-from utils import DEFAULT_MODEL, LOGGER, get_device, resolve_model
-
-# data.py lives at the codebase root. Appended so this directory's modules
-# (utils, ...) keep priority.
-sys.path.append(str(Path(__file__).resolve().parents[2]))
+from models.videomae.utils import DEFAULT_CONFIG_PATH, LOGGER, MODEL_NAME, get_device
 
 from data import (  # noqa: E402
     CONFIG_FILE,
     METADATA_FILE,
-    NOISINGS,
     kfold_by_scene,
     load_cache_metadata,
     split_by_scene,
@@ -94,7 +90,7 @@ from data import (  # noqa: E402
 )
 
 
-CONFIG_PATH = Path(__file__).with_name("args.yaml")
+CONFIG_PATH = DEFAULT_CONFIG_PATH
 
 OPTIMIZERS = {
     "adam": torch.optim.Adam,
@@ -114,16 +110,13 @@ DATASETS = (PHYS2, PHYSION_PP)
 # Split directories of each dataset's cache (see cache_data.py).
 PHYS2_SPLIT = "Main"
 
-# probe.data key of the shared IntPhys2 metadata.csv used for every
-# (model, mode) instead of each cache's own Main/metadata.csv.
+# probe.data key of a shared IntPhys2 metadata.csv used instead of the
+# cache's own Main/metadata.csv.
 INTPHYS2_METADATA_KEY = "intphy2_metadata_path"
 # Outcome of an IntPhys2 type (<k>_Possible / <k>_Impossible) -> label.
 INTPHYS2_LABELS = {"possible": 1, "impossible": 0}
 PHYSION_TRAIN_SPLIT = "readout_data"
 PHYSION_TEST_SPLIT = "test_data"
-
-# probe.data.mode -> the noising recorded in cache_config.json.
-MODE_NOISING = {"fw_noised": "forward", "inv_noised": "inverse"}
 
 DEFAULT_CV_FOLDS = 4
 DEFAULT_CV_SEED = 0
@@ -134,7 +127,7 @@ DEFAULT_VAL_FRACTION = 0.2
 # (physion_pp), whose probes then train on the whole readout_data.
 MONITORED_SPLIT = {PHYS2: "val", PHYSION_PP: "test"}
 
-# Results file of one (model, mode) combination: <prefix>_<model>_<mode>.csv.
+# Results file: <prefix>_VideoMAEv2.csv.
 RESULTS_PREFIX = "probe_metrics"
 # phys2 relative surprise: per probe, and per probe and SceneIndex.
 SURPRISE_PREFIX = "relative_surprise"
@@ -143,8 +136,11 @@ SURPRISE_SCENES_PREFIX = "relative_surprise_scenes"
 # Class index of impossible videos (label 0); possible is 1.
 IMPOSSIBLE = 0
 
+# probe.data key of each dataset's cache root.
+ROOT_KEYS = {PHYS2: "phys2_root", PHYSION_PP: "physion_root"}
+
 # Columns that identify a probe in the results files.
-PROBE_KEY = ("noise_level", "layer", "pooling")
+PROBE_KEY = ("layer", "pooling")
 
 # (train, val, test) indices into the probed videos, one per fold. val is
 # empty without early stopping.
@@ -298,12 +294,13 @@ def load_probe_config(
     overrides: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
-    A probe section of args.yaml (probe by default; seed_probe.py reads
-    seed_probe) as one dict: its data and train keys plus metrics,
-    validated, with dataset, optimizer, and metrics in canonical form. model
-    and mode become the lists models and modes (canonical, deduplicated);
-    run_config picks one combination of them. overrides replace data keys
-    before validation (e.g. a fixed dataset and mode).
+    The probe section of args.yaml as one dict: its data and train keys
+    plus metrics, validated, with optimizer and metrics in canonical form,
+    model = VideoMAEv2, and datasets: the list of datasets to probe
+    (probe.data.dataset, one or a list, deduplicated). dataset_config gives
+    one dataset's settings; every dataset's are validated here, so config
+    errors show up before any probe trains. overrides replace data keys
+    before validation (e.g. a fixed dataset).
     """
     with open(path, "r", encoding="utf-8") as file:
         settings = yaml.safe_load(file)[section]
@@ -317,41 +314,23 @@ def load_probe_config(
         ],
     }
 
-    config["dataset"] = str(config["dataset"]).strip().lower()
+    config["datasets"] = as_list(
+        [str(dataset).strip().lower() for dataset in as_list(config.pop("dataset", None))]
+    )
+    unknown_datasets = [d for d in config["datasets"] if d not in DATASETS]
 
-    if config["dataset"] not in DATASETS:
+    if unknown_datasets or not config["datasets"]:
         raise ValueError(
-            f"{section}.data.dataset must be one of {DATASETS}, got {config['dataset']!r}."
+            f"{section}.data.dataset must be one of {DATASETS} or a list of them, "
+            f"got {unknown_datasets or config['datasets']!r}."
         )
 
-    config["models"] = as_list(
-        [resolve_model(model) for model in as_list(config.pop("model", None) or DEFAULT_MODEL)]
-    )
-    config["modes"] = as_list(
-        [str(mode).strip().lower() for mode in as_list(config.pop("mode", None))]
-    )
-    unknown_modes = [mode for mode in config["modes"] if mode not in MODE_NOISING]
-
-    if unknown_modes or not config["modes"]:
-        raise ValueError(
-            f"probe.data.mode must list values of {list(MODE_NOISING)}, got "
-            f"{unknown_modes or config['modes']!r}."
-        )
+    config["model"] = MODEL_NAME
 
     # Seeds the phys2 folds and every dataset's validation split.
     config["cv_seed"] = int(
         DEFAULT_CV_SEED if config.get("cv_seed") is None else config["cv_seed"]
     )
-
-    if config["dataset"] == PHYS2:
-        config["cv_folds"] = int(config.get("cv_folds") or DEFAULT_CV_FOLDS)
-
-        if config["cv_folds"] < 2:
-            raise ValueError(
-                f"probe.data.cv_folds must be at least 2, got {config['cv_folds']}."
-            )
-    elif not config.get("test_root"):
-        raise ValueError("probe.data.test_root must be set for physion_pp.")
 
     config["optimizer"] = str(config["optimizer"]).strip().lower()
 
@@ -368,6 +347,39 @@ def load_probe_config(
 
     if unknown:
         raise ValueError(f"Unknown metrics {unknown}; choose from {list(METRICS)}.")
+
+    for dataset in config["datasets"]:
+        dataset_config(config, dataset)
+
+    return config
+
+
+def dataset_config(config: Dict[str, Any], dataset: str) -> Dict[str, Any]:
+    """
+    A copy of config (from load_probe_config) for probing one dataset:
+    dataset set, train_root and test_root from the dataset's root
+    (ROOT_KEYS; train_root / test_root as a fallback), and the
+    dataset-specific checks: cv_folds for phys2, and the early-stopping
+    metric scored on the dataset's monitored set (load_early_stopping).
+    """
+    config = {**config, "dataset": dataset}
+    root = config.get(ROOT_KEYS[dataset])
+
+    if root:
+        config["train_root"] = config["test_root"] = root
+
+    if not config.get("train_root"):
+        raise ValueError(f"probe.data.{ROOT_KEYS[dataset]} must be set for {dataset}.")
+
+    if dataset == PHYS2:
+        config["cv_folds"] = int(config.get("cv_folds") or DEFAULT_CV_FOLDS)
+
+        if config["cv_folds"] < 2:
+            raise ValueError(
+                f"probe.data.cv_folds must be at least 2, got {config['cv_folds']}."
+            )
+    elif not config.get("test_root"):
+        raise ValueError(f"probe.data.{ROOT_KEYS[dataset]} must be set for {dataset}.")
 
     load_early_stopping(config)
 
@@ -438,14 +450,9 @@ def load_early_stopping(config: Dict[str, Any]):
         )
 
 
-def run_config(config: Dict[str, Any], model: str, mode: str) -> Dict[str, Any]:
-    """config for probing one (model, mode) combination."""
-    return {**config, "model": model, "mode": mode}
-
-
 def cache_folder_name(config: Dict[str, Any]) -> str:
-    """<model>_<mode>, the folder cache_data.output_dir_for writes."""
-    return f"{config['model']}_{config['mode']}"
+    """VideoMAEv2, the folder cache_data.output_dir_for writes."""
+    return config["model"]
 
 
 def find_cache_root(
@@ -455,10 +462,10 @@ def find_cache_root(
     marker: str = METADATA_FILE,
 ) -> Path:
     """
-    The <model>_<mode> cache folder under root holding the split (a
+    The VideoMAEv2 cache folder under root holding the split (a
     <split>/<marker> file; metadata.csv marks a complete split, written
-    last): root itself, root/<model>_<mode>, or else a folder of that name
-    (any case) at any depth below root. It must be unique.
+    last): root itself, root/VideoMAEv2, or else a folder of that name (any
+    case) at any depth below root. It must be unique.
     """
     root = Path(root)
     name = cache_folder_name(config)
@@ -495,14 +502,15 @@ def find_cache_root(
         subfolders = sorted(path.name for path in root.iterdir() if path.is_dir())
         raise FileNotFoundError(
             f"No {name} cache folder under {root}. Its subfolders: "
-            f"{subfolders or 'none'}. Check probe.data.model and mode."
+            f"{subfolders or 'none'}. Check probe.data.{ROOT_KEYS[config['dataset']]}."
         )
 
     return complete[0]
 
 
 def results_path_for(config: Dict[str, Any], prefix: str = RESULTS_PREFIX) -> Path:
-    """<result_output_root>/<dataset>/<prefix>_<model>_<mode>.csv."""
+    """
+    <result_output_root>/<dataset>/<prefix>_VideoMAEv2.csv."""
     return (
         Path(config["result_output_root"])
         / config["dataset"]
@@ -599,10 +607,8 @@ def load_splits(
     validation set (with_validation).
     """
     if config["dataset"] == PHYSION_PP:
-        train_df, cache_config = load_cache_metadata(
-            find_cache_root(config["train_root"], config, PHYSION_TRAIN_SPLIT),
-            PHYSION_TRAIN_SPLIT,
-        )
+        cache_root = find_cache_root(config["train_root"], config, PHYSION_TRAIN_SPLIT)
+        train_df, cache_config = load_cache_metadata(cache_root, PHYSION_TRAIN_SPLIT)
         test_df, test_config = load_cache_metadata(
             find_cache_root(config["test_root"], config, PHYSION_TEST_SPLIT),
             PHYSION_TEST_SPLIT,
@@ -622,16 +628,17 @@ def load_splits(
         df = pd.concat([train_df, test_df], ignore_index=True)
         splits = [(np.arange(len(train_df)), np.arange(len(train_df), len(df)))]
     elif config.get(INTPHYS2_METADATA_KEY):  # phys2 from here on
-        # One shared metadata.csv for every (model, mode); each cache only
-        # needs its Main/cache_config.json and videos/.
-        df, cache_config = load_intphys2_metadata(
-            config[INTPHYS2_METADATA_KEY],
-            find_cache_root(config["train_root"], config, PHYS2_SPLIT, marker=CONFIG_FILE),
+        # A shared metadata.csv; the cache only needs its
+        # Main/cache_config.json and videos/.
+        cache_root = find_cache_root(
+            config["train_root"], config, PHYS2_SPLIT, marker=CONFIG_FILE
         )
+        df, cache_config = load_intphys2_metadata(config[INTPHYS2_METADATA_KEY], cache_root)
     else:
-        df, cache_config = load_cache_metadata(
-            find_cache_root(config["train_root"], config, PHYS2_SPLIT), PHYS2_SPLIT
-        )
+        cache_root = find_cache_root(config["train_root"], config, PHYS2_SPLIT)
+        df, cache_config = load_cache_metadata(cache_root, PHYS2_SPLIT)
+
+    LOGGER.info("%s: probing cache %s", config["model"], cache_root)
 
     if config["dataset"] == PHYS2:
         df = df.reset_index(drop=True)
@@ -646,12 +653,10 @@ def load_splits(
         for train_index, test_index in splits
     ]
 
-    noising = cache_config.get("noising")
-
-    if noising != MODE_NOISING[config["mode"]]:
+    if cache_config.get("model") != config["model"]:
         raise ValueError(
-            f"mode {config['mode']} expects a {MODE_NOISING[config['mode']]!r} "
-            f"noising cache, but this cache has noising {noising!r}."
+            f"{cache_root} holds a {cache_config.get('model')!r} cache, not "
+            f"{config['model']!r}."
         )
 
     return df, folds, cache_config
@@ -681,11 +686,16 @@ def with_validation(
     )
 
 
-class LevelActivationDataset(Dataset):
+def activation_key(layer: int, pooling: str) -> str:
+    """Key of one (layer, pooling) activation (as cache_data.activation_key)."""
+    return f"layer{int(layer)}_{pooling}"
+
+
+class ActivationDataset(Dataset):
     """
-    (features, label) of one noise level per cached video. features maps
-    each pooling to its fp16 (layers, dim) activations, each flattened
-    (spatial_mean (3, 1920) -> (5760,)). keys maps each pooling to its
+    (features, label) per cached video. features maps each pooling to its
+    fp16 (layers, dim) activations, each flattened (spatial_mean (3, 768)
+    -> (2304,)). keys maps each pooling to its
     activation key per layer. Files are memory-mapped, so only these
     activations are read.
     """
@@ -711,23 +721,21 @@ class LevelActivationDataset(Dataset):
         return features, torch.tensor(row["label"], dtype=torch.long)
 
 
-def load_level_features(
+def load_features(
     df: pd.DataFrame,
     cache_config: Dict[str, Any],
-    level: int,
     config: Dict[str, Any],
 ) -> Tuple[Dict[str, torch.Tensor], torch.Tensor]:
     """
-    Every video's activations at one noise level: {pooling: fp16 (videos,
-    layers, dim)} with layers in cache_config order, and (videos,) labels.
+    Every video's activations: {pooling: fp16 (videos, layers, dim)} with
+    layers in cache_config order, and (videos,) labels.
     """
-    _, key_fn = NOISINGS[cache_config["noising"]]
     keys = {
-        pooling: [key_fn(level, layer, pooling) for layer in cache_config["layers"]]
+        pooling: [activation_key(layer, pooling) for layer in cache_config["layers"]]
         for pooling in cache_config["activation_pooling"]
     }
     loader = DataLoader(
-        LevelActivationDataset(df, keys),
+        ActivationDataset(df, keys),
         batch_size=config["batch_size"],
         num_workers=config["num_workers"],
         shuffle=False,
@@ -797,11 +805,10 @@ def run_columns(config: Dict[str, Any], num_folds: int) -> Dict[str, Any]:
     return columns
 
 
-def probe_keys(frame: pd.DataFrame) -> List[Tuple[int, int, str]]:
+def probe_keys(frame: pd.DataFrame) -> List[Tuple[int, str]]:
     """PROBE_KEY tuple of every row of a results frame."""
     return list(
         zip(
-            frame["noise_level"].astype(int),
             frame["layer"].astype(int),
             frame["pooling"].astype(str),
         )
@@ -1254,22 +1261,16 @@ def evaluate_fold(
 
 def train(config: Dict[str, Any]):
     """
-    Train one probe per (noise level, layer, pooling) of one (model, mode)
-    cache, once per fold, and append its fold-averaged metrics to
-    probe_metrics_<model>_<mode>.csv (and, for phys2, its relative surprise
-    to the relative_surprise files) as soon as all its folds are trained.
-    Within a noise level, the folds are the outer loop, so progress is
-    logged once per fold.
+    Train one probe per (layer, pooling) of the VideoMAEv2 cache, once per
+    fold, and append its fold-averaged metrics to
+    probe_metrics_VideoMAEv2.csv (and, for phys2, its relative surprise to
+    the relative_surprise files) as soon as all its folds are trained. The
+    folds are the outer loop, so progress is logged once per fold.
     """
     device = get_device()
     df, folds, cache_config = load_splits(config)
     num_folds = len(folds)
 
-    levels_key, _ = NOISINGS[cache_config["noising"]]
-    levels = [int(level) for level in cache_config[levels_key]]
-    # Timestep label of each level: the level itself for forward noising,
-    # step_timesteps (grid[step + 1]) for inverse noising.
-    timesteps = [int(t) for t in cache_config.get("step_timesteps", levels)]
     layers = [int(layer) for layer in cache_config["layers"]]
     poolings = list(cache_config["activation_pooling"])
 
@@ -1290,133 +1291,136 @@ def train(config: Dict[str, Any]):
     names = metric_names(config)
     cv_columns = run_columns(config, num_folds)
 
-    if num_folds == 1:
-        LOGGER.info("%s | %s", config["model"], config["mode"])
+    todo = [
+        (layer, pooling)
+        for layer in layers
+        for pooling in poolings
+        if (layer, pooling) not in done
+    ]
 
-    for level, timestep in zip(levels, timesteps):
-        todo = [
-            (layer, pooling)
-            for layer in layers
-            for pooling in poolings
-            if (level, layer, pooling) not in done
-        ]
+    if not todo:
+        LOGGER.info("All %d probes are already in %s.", len(layers) * len(poolings), results_path)
+        return
 
-        if not todo:
-            continue
+    LOGGER.info(
+        "%s | %s | %d probes to train (%d already done) | %d folds",
+        config["model"],
+        config["dataset"],
+        len(todo),
+        len(done),
+        num_folds,
+    )
 
-        # Each cache file is read once per level; folds slice these features.
-        features, labels = load_level_features(df, cache_config, level, config)
-        fold_metrics: Dict[Tuple[int, str], List[Dict[str, float]]] = {
-            probe: [] for probe in todo
-        }
-        fold_scenes: Dict[Tuple[int, str], List[pd.DataFrame]] = {
-            probe: [] for probe in todo
-        }
+    # Each cache file is read once; folds slice these features.
+    features, labels = load_features(df, cache_config, config)
+    fold_metrics: Dict[Tuple[int, str], List[Dict[str, float]]] = {
+        probe: [] for probe in todo
+    }
+    fold_scenes: Dict[Tuple[int, str], List[pd.DataFrame]] = {
+        probe: [] for probe in todo
+    }
 
-        for fold, (train_index, val_index, test_index) in enumerate(folds):
-            if num_folds > 1:
-                LOGGER.info(
-                    "%s | %s | fold %d/%d",
-                    config["model"],
-                    config["mode"],
-                    fold + 1,
-                    num_folds,
+    for fold, (train_index, val_index, test_index) in enumerate(folds):
+        if num_folds > 1:
+            LOGGER.info("%s | fold %d/%d", config["model"], fold + 1, num_folds)
+
+        for layer, pooling in todo:
+            x = features[pooling][:, layers.index(layer)].float()
+            metrics, test_logits = evaluate_fold(
+                x,
+                labels,
+                conditions,
+                condition_names,
+                train_index,
+                val_index,
+                test_index,
+                config,
+                device,
+            )
+            fold_metrics[(layer, pooling)].append(metrics)
+
+            if pairs is not None:
+                fold_scenes[(layer, pooling)].append(
+                    relative_surprise(test_logits, test_index, pairs, len(df)).assign(
+                        fold=fold + 1
+                    )
                 )
 
-            for layer, pooling in todo:
-                x = features[pooling][:, layers.index(layer)].float()
-                metrics, test_logits = evaluate_fold(
-                    x,
-                    labels,
-                    conditions,
-                    condition_names,
-                    train_index,
-                    val_index,
-                    test_index,
-                    config,
-                    device,
-                )
-                fold_metrics[(layer, pooling)].append(metrics)
+            if fold < num_folds - 1:
+                continue
 
-                if pairs is not None:
-                    fold_scenes[(layer, pooling)].append(
-                        relative_surprise(test_logits, test_index, pairs, len(df)).assign(
-                            fold=fold + 1
-                        )
-                    )
+            # Last fold: the probe is finished, write its rows.
+            metrics = fold_metrics.pop((layer, pooling))
+            scenes = fold_scenes.pop((layer, pooling))
+            identity = {
+                "model": config["model"],
+                "dataset": config["dataset"],
+                "layer": layer,
+                "pooling": pooling,
+                "feature_dim": x.shape[1],
+            }
 
-                if fold < num_folds - 1:
-                    continue
-
-                # Last fold: the probe is finished, write its rows.
-                metrics = fold_metrics.pop((layer, pooling))
-                scenes = fold_scenes.pop((layer, pooling))
-                identity = {
-                    "model": config["model"],
-                    "dataset": config["dataset"],
-                    "mode": config["mode"],
-                    "noising": cache_config["noising"],
-                    "noise_level": level,
-                    "timestep": timestep,
-                    "layer": layer,
-                    "pooling": pooling,
-                    "feature_dim": x.shape[1],
-                }
-
-                # Surprise first: the metrics row marks the probe done.
-                if pairs is not None:
-                    scene_columns = [
-                        "fold",
-                        "SceneIndex",
-                        "scene",
-                        "condition",
-                        "num_pairs",
-                        "rel_surprise_logit",
-                        "rel_surprise_sigmoid",
-                    ]
-                    append_rows(
-                        scenes_path,
-                        [
-                            {**identity, **row}
-                            for row in pd.concat(scenes)[scene_columns].to_dict("records")
-                        ],
-                    )
-                    append_rows(
-                        surprise_path,
-                        [
-                            {
-                                **identity,
-                                **cv_columns,
-                                **summarize_surprise(scenes, condition_names),
-                            }
-                        ],
-                    )
-
+            # Surprise first: the metrics row marks the probe done.
+            if pairs is not None:
+                scene_columns = [
+                    "fold",
+                    "SceneIndex",
+                    "scene",
+                    "condition",
+                    "num_pairs",
+                    "rel_surprise_logit",
+                    "rel_surprise_sigmoid",
+                ]
                 append_rows(
-                    results_path,
-                    [{**identity, **cv_columns, **summarize_folds(metrics, names)}],
+                    scenes_path,
+                    [
+                        {**identity, **row}
+                        for row in pd.concat(scenes)[scene_columns].to_dict("records")
+                    ],
                 )
+                append_rows(
+                    surprise_path,
+                    [
+                        {
+                            **identity,
+                            **cv_columns,
+                            **summarize_surprise(scenes, condition_names),
+                        }
+                    ],
+                )
+
+            append_rows(
+                results_path,
+                [{**identity, **cv_columns, **summarize_folds(metrics, names)}],
+            )
 
 
 def main():
     config = load_probe_config()
-    combinations = [(model, mode) for model in config["models"] for mode in config["modes"]]
     failed = []
 
-    for model, mode in combinations:
-        combo = run_config(config, model, mode)
+    for number, dataset in enumerate(config["datasets"], start=1):
+        LOGGER.info(
+            "[%d/%d] Probing %s on %s.",
+            number,
+            len(config["datasets"]),
+            config["model"],
+            dataset,
+        )
 
         try:
-            train(combo)
+            train(dataset_config(config, dataset))
         except Exception:
-            LOGGER.exception("%s | %s failed; continuing.", model, mode)
-            failed.append(cache_folder_name(combo))
+            LOGGER.exception("%s | %s failed; continuing.", config["model"], dataset)
+            failed.append(dataset)
 
     if failed:
         raise RuntimeError(
-            f"{len(failed)} of {len(combinations)} combinations failed: {failed}. "
+            f"{len(failed)} of {len(config['datasets'])} datasets failed: {failed}. "
             "See the errors above."
         )
+
+    LOGGER.info("Finished successfully (%d datasets).", len(config["datasets"]))
 
 
 if __name__ == "__main__":

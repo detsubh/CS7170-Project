@@ -56,7 +56,7 @@ import pandas as pd
 import torch
 import yaml
 
-from probe import (
+from probe_DiT import (
     CONFIG_FILE,
     CONFIG_PATH,
     INTPHYS2_METADATA_KEY,
@@ -78,7 +78,7 @@ from probe import (
     train_probe,
     with_validation,
 )
-from utils import LOGGER, get_device
+from models.DiTs.utils import LOGGER, get_device
 
 
 SECTION = "seed_probe"

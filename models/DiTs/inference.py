@@ -17,7 +17,7 @@ import torch
 from diffusers import CogVideoXPipeline
 from diffusers.utils import export_to_video
 
-from utils import (
+from models.DiTs.utils import (
     DEFAULT_CONFIG_PATH,
     LOGGER,
     load_config_pipeline,

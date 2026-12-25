@@ -13,7 +13,7 @@ import torch
 import torch.nn.functional as F
 from diffusers.utils import load_video
 
-from utils import LOGGER
+from models.DiTs.utils import LOGGER
 
 
 # The CogVideoX VAE compresses time by 4 and space by 8, and the Transformer

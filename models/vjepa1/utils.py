@@ -4,15 +4,15 @@
 Shared helpers for the V-JEPA (v1) scripts: logging, YAML config loading,
 device and dtype selection, and model loading.
 
-The encoder is built from a local clone of facebookresearch/jepa and loaded
-from its released .pth.tar checkpoints (jepa_repo, checkpoint_path).
+The encoder is built from the vendored core/ package (the encoder files of
+facebookresearch/jepa's src/, see core/LICENSE) and loaded from its released
+.pth.tar checkpoints (checkpoint_path).
 """
 
 import logging
-import sys
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, fields
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Sequence, Tuple, Union
 
 import torch
 import yaml
@@ -25,15 +25,19 @@ logging.basicConfig(
 
 LOGGER = logging.getLogger("vjepa1")
 
-DEFAULT_CONFIG_PATH = Path(__file__).with_name("model_args.yaml")
+DEFAULT_CONFIG_PATH = Path(__file__).with_name("args.yaml")
+
+# Names the cache folder (<output_root>/<MODEL_NAME>/<split>) and the probe
+# results files.
+MODEL_NAME = "VJEPA1"
 
 # resize: squash the full frame to resolution x resolution.
 # center_crop: the jepa eval transform (resize the short side to
 # resolution * 256 / 224, then center crop).
 RESIZE_MODES = ("resize", "center_crop")
 
-# Encoder constructors in src.models.vision_transformer of the jepa repo that
-# have released V-JEPA checkpoints.
+# Encoder constructors in core.models.vision_transformer that have released
+# V-JEPA checkpoints.
 ARCHS = ("vit_large", "vit_huge")
 
 # The released checkpoints use patch 16, tubelet 2, and the uniform_power
@@ -47,8 +51,6 @@ UNIFORM_POWER = True
 class ModelConfig:
     """Model and preprocessing settings, from the model section of the YAML."""
 
-    # Local clone of https://github.com/facebookresearch/jepa.
-    jepa_repo: str = ""
     # Released checkpoint, e.g. vitl16.pth.tar or vith16-384.pth.tar.
     checkpoint_path: str = ""
     arch: str = "vit_large"
@@ -62,16 +64,19 @@ class ModelConfig:
     resolution: int = 224
     resize_mode: str = "resize"
     print_model_structure: bool = False
-    # Input video for get_activations.py (from input.video_path).
+    # Input video for get_activations.py (from get_activations.video_path).
     video_path: str = ""
 
 
 @dataclass
 class ActivationConfig:
-    """Settings for get_activations.py, from the activations section."""
+    """Settings for get_activations.py, from the get_activations section."""
 
     features_dir: str = "./features"
-    layers: List[int] = field(default_factory=lambda: [4, 8, 14, 20, 23])
+    # Block indices or "all" (see resolve_layers).
+    layers: Union[str, List[int]] = "all"
+    # Also read by load_model_config.
+    video_path: str = ""
 
 
 def load_yaml(config_path: str) -> Dict[str, Any]:
@@ -104,14 +109,16 @@ def _build(cls, settings: Dict[str, Any], section: str, config_path: str):
 def load_model_config(config_path: str) -> ModelConfig:
     """
     Build a ModelConfig from the model section of the YAML, plus
-    input.video_path. Missing keys keep their defaults.
+    get_activations.video_path. Missing keys keep their defaults.
     """
     data = load_yaml(config_path)
     settings = dict(data.get("model") or {})
-    video_path = (data.get("input") or {}).get("video_path")
+    video_path = (data.get("get_activations") or {}).get("video_path")
 
     if "video_path" in settings:
-        raise ValueError(f"Set the video path as input.video_path in {config_path}.")
+        raise ValueError(
+            f"Set the video path as get_activations.video_path in {config_path}."
+        )
 
     if video_path:
         settings["video_path"] = video_path
@@ -131,17 +138,35 @@ def load_model_config(config_path: str) -> ModelConfig:
 
 
 def load_activation_config(config_path: str) -> ActivationConfig:
-    """Build an ActivationConfig from the activations section of the YAML."""
-    settings = load_yaml(config_path).get("activations") or {}
-    config = _build(ActivationConfig, settings, "activations", config_path)
+    """Build an ActivationConfig from the get_activations section of the YAML."""
+    settings = load_yaml(config_path).get("get_activations") or {}
+    return _build(ActivationConfig, settings, "get_activations", config_path)
 
-    if not isinstance(config.layers, list) or not config.layers:
+
+def resolve_layers(layers: Union[str, int, Sequence[int]], num_blocks: int) -> List[int]:
+    """Block indices from "all", one int, or a list of ints."""
+    if isinstance(layers, str):
+        if layers.strip().lower() != "all":
+            raise ValueError(f"layers must be 'all' or block indices, got {layers!r}.")
+
+        return list(range(num_blocks))
+
+    if isinstance(layers, int):
+        layers = [layers]
+
+    layers = sorted({int(layer) for layer in layers})
+
+    if not layers:
+        raise ValueError("layers must name at least one encoder block.")
+
+    invalid = [layer for layer in layers if not 0 <= layer < num_blocks]
+
+    if invalid:
         raise ValueError(
-            f"activations.layers in {config_path} must be a non-empty list "
-            "of encoder block indices."
+            f"Layers {invalid} are invalid; the encoder has {num_blocks} blocks."
         )
 
-    return config
+    return layers
 
 
 def parse_dtype(dtype_name: str) -> torch.dtype:
@@ -206,25 +231,12 @@ def print_model_structure(model: torch.nn.Module):
         LOGGER.info("Block %d: %s", index, type(block).__name__)
 
 
-def import_vision_transformer(jepa_repo: str):
+def import_vision_transformer():
     """
-    Import src.models.vision_transformer from a jepa clone. The repo root is
-    appended to sys.path so this directory's modules (utils, ...) keep
-    priority; the jepa code only imports through its own `src.` package.
+    core.models.vision_transformer, the jepa encoder definition vendored
+    next to this file (its imports within core are relative).
     """
-    repo = Path(jepa_repo).expanduser().resolve()
-
-    if not (repo / "src" / "models" / "vision_transformer.py").is_file():
-        raise FileNotFoundError(
-            f"model.jepa_repo={jepa_repo!r} is not a clone of "
-            "https://github.com/facebookresearch/jepa "
-            "(src/models/vision_transformer.py not found)."
-        )
-
-    if str(repo) not in sys.path:
-        sys.path.append(str(repo))
-
-    from src.models import vision_transformer
+    from models.vjepa1.core.models import vision_transformer
 
     return vision_transformer
 
@@ -285,7 +297,7 @@ def load_model(config: ModelConfig):
     LOGGER.info("Using dtype: %s", dtype)
     LOGGER.info("Using device: %s", device)
 
-    vision_transformer = import_vision_transformer(config.jepa_repo)
+    vision_transformer = import_vision_transformer()
 
     # img_size and num_frames set the stored positional embedding shape, so
     # they must match the checkpoint (num_frames 16; resolution 224 or 384).

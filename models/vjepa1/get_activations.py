@@ -5,7 +5,9 @@ Record V-JEPA (v1) encoder activations for one video.
 
 The preprocessed video goes once through the encoder; outputs of the selected
 blocks are recorded and the forward pass stops after the deepest one. Saves
-one layer_XX.pt per block (features_dir). Settings come from model_args.yaml.
+one layer_XX.pt per block (features_dir). Settings come from the model and
+get_activations sections of args.yaml. cache_data.py uses ActivationRecorder
+(via collect_activations) with a reduce_fn that pools each block output.
 
     python get_activations.py [--video_path ./clip.mp4]
 """
@@ -13,19 +15,20 @@ one layer_XX.pt per block (features_dir). Settings come from model_args.yaml.
 import argparse
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 import torch
 
-from utils import (
+from models.vjepa1.utils import (
     DEFAULT_CONFIG_PATH,
     LOGGER,
     get_encoder_blocks,
     load_activation_config,
     load_model,
     load_model_config,
+    resolve_layers,
 )
-from video_processing import load_video_tensor, preprocess_video
+from models.vjepa1.video_processing import load_and_preprocess
 
 
 def get_module_output(output: Any) -> Optional[torch.Tensor]:
@@ -51,6 +54,9 @@ class _StopForward(Exception):
     """Raised after the deepest requested block to skip the rest."""
 
 
+ReduceFn = Callable[[torch.Tensor], Union[torch.Tensor, Dict[str, torch.Tensor]]]
+
+
 class ActivationRecorder:
     """
     Records outputs of selected blocks for one forward pass, moved to CPU.
@@ -60,6 +66,12 @@ class ActivationRecorder:
         with ActivationRecorder(blocks, [8, 14]) as recorder:
             model(x)
         recorder.activations[14]
+
+    With stop_early=False the forward pass runs to completion. reduce_fn, if
+    given, maps each (batch, tokens, dim) activation, still on its device,
+    to a tensor or a dict of tensors (e.g. pooled features); the result is
+    moved to CPU and stored instead of the full activation. expected_tokens,
+    if given, is checked against every activation before reduce_fn.
     """
 
     def __init__(
@@ -67,12 +79,18 @@ class ActivationRecorder:
         blocks: torch.nn.ModuleList,
         layer_ids: List[int],
         save_dtype: Optional[torch.dtype] = None,
+        stop_early: bool = True,
+        reduce_fn: Optional[ReduceFn] = None,
+        expected_tokens: Optional[int] = None,
     ):
         self.blocks = blocks
         self.layer_ids = sorted(set(layer_ids))
         self.save_dtype = save_dtype
+        self.stop_early = stop_early
+        self.reduce_fn = reduce_fn
+        self.expected_tokens = expected_tokens
 
-        self.activations: Dict[int, torch.Tensor] = {}
+        self.activations: Dict[int, Union[torch.Tensor, Dict[str, torch.Tensor]]] = {}
         self.hooks = []
 
     def _make_hook(self, layer_id: int, stop_after: bool):
@@ -88,19 +106,44 @@ class ActivationRecorder:
             else:
                 activation = activation.detach()
 
-                if self.save_dtype is not None and activation.is_floating_point():
-                    activation = activation.to(self.save_dtype)
-
-                self.activations[layer_id] = activation.cpu().contiguous()
-
                 LOGGER.debug(
                     "Captured layer=%d shape=%s", layer_id, tuple(activation.shape)
                 )
 
-            if stop_after:
+                if (
+                    self.expected_tokens is not None
+                    and activation.shape[1] != self.expected_tokens
+                ):
+                    raise RuntimeError(
+                        f"Layer {layer_id} has {activation.shape[1]} tokens, "
+                        f"expected {self.expected_tokens}. Check patch_size and "
+                        "tubelet_size of the encoder."
+                    )
+
+                if self.reduce_fn is not None:
+                    # Reduced on the activation's device, so only the (small)
+                    # result is copied to CPU.
+                    reduced = self.reduce_fn(activation)
+
+                    if torch.is_tensor(reduced):
+                        self.activations[layer_id] = self._to_cpu(reduced)
+                    else:
+                        self.activations[layer_id] = {
+                            key: self._to_cpu(value) for key, value in reduced.items()
+                        }
+                else:
+                    self.activations[layer_id] = self._to_cpu(activation)
+
+            if stop_after and self.stop_early:
                 raise _StopForward
 
         return hook
+
+    def _to_cpu(self, tensor: torch.Tensor) -> torch.Tensor:
+        if self.save_dtype is not None and tensor.is_floating_point():
+            tensor = tensor.to(self.save_dtype)
+
+        return tensor.cpu().contiguous()
 
     def register(self):
         """Register hooks on the selected blocks."""
@@ -141,8 +184,8 @@ class ActivationRecorder:
 class ActivationResult:
     """Activations from one encoder forward pass."""
 
-    # layer index -> (batch, tokens, hidden_size)
-    activations: Dict[int, torch.Tensor]
+    # layer index -> (batch, tokens, hidden_size), or reduce_fn's output
+    activations: Dict[int, Union[torch.Tensor, Dict[str, torch.Tensor]]]
     # (frames / tubelet, rows, cols); tokens = product of these
     token_grid: Tuple[int, int, int]
 
@@ -161,6 +204,7 @@ def collect_activations(
     pixel_values: torch.Tensor,
     layer_indices: List[int],
     save_dtype: Optional[torch.dtype] = None,
+    reduce_fn: Optional[ReduceFn] = None,
 ) -> ActivationResult:
     """
     Run the encoder on preprocessed video and record the selected blocks.
@@ -170,30 +214,31 @@ def collect_activations(
         pixel_values: (batch, frames, 3, H, W) from preprocess_video.
         layer_indices: Encoder block indices to record.
         save_dtype: dtype for stored activations; None keeps the model dtype.
+        reduce_fn: Applied to each (batch, tokens, dim) block output on the
+            model's device (see ActivationRecorder); None stores it whole.
     """
     device = next(model.parameters()).device
     dtype = next(model.parameters()).dtype
-
-    # The jepa encoder takes (batch, 3, frames, H, W).
-    encoder_input = pixel_values.permute(0, 2, 1, 3, 4).to(device, dtype)
-
-    with torch.inference_mode():
-        with ActivationRecorder(
-            get_encoder_blocks(model), layer_indices, save_dtype=save_dtype
-        ) as recorder:
-            model(encoder_input)
 
     _, num_frames, _, height, width = pixel_values.shape
     token_grid = token_grid_for(model, num_frames, height, width)
     num_tokens = token_grid[0] * token_grid[1] * token_grid[2]
 
-    for layer_id, activation in recorder.activations.items():
-        if activation.shape[1] != num_tokens:
-            raise RuntimeError(
-                f"Layer {layer_id} has {activation.shape[1]} tokens, expected "
-                f"{num_tokens} for token grid {token_grid}. Check patch_size "
-                "and tubelet_size of the encoder."
-            )
+    with torch.inference_mode():
+        with ActivationRecorder(
+            get_encoder_blocks(model),
+            layer_indices,
+            save_dtype=save_dtype,
+            reduce_fn=reduce_fn,
+            expected_tokens=num_tokens,
+        ) as recorder:
+            # The jepa encoder takes (batch, 3, frames, H, W).
+            model(pixel_values.permute(0, 2, 1, 3, 4).to(device, dtype))
+
+    missing = [layer for layer in layer_indices if layer not in recorder.activations]
+
+    if missing:
+        raise RuntimeError(f"No activations recorded for layers {missing}.")
 
     return ActivationResult(activations=recorder.activations, token_grid=token_grid)
 
@@ -245,7 +290,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--video_path",
         type=str,
         default=None,
-        help="Input video. Overrides input.video_path in --config.",
+        help="Input video. Overrides get_activations.video_path in --config.",
     )
     return parser
 
@@ -261,21 +306,16 @@ def main():
 
     if not video_path:
         raise ValueError(
-            f"No input video. Set input.video_path in {args.config} "
+            f"No input video. Set get_activations.video_path in {args.config} "
             "or pass --video_path."
         )
 
     model, _, dtype = load_model(config)
 
-    pixel_values = preprocess_video(
-        load_video_tensor(video_path, num_frames=config.num_frames),
-        resolution=config.resolution,
-        resize_mode=config.resize_mode,
-    )
+    pixel_values = load_and_preprocess(video_path, config)
 
-    result = collect_activations(
-        model, pixel_values, act_config.layers, save_dtype=dtype
-    )
+    layers = resolve_layers(act_config.layers, len(get_encoder_blocks(model)))
+    result = collect_activations(model, pixel_values, layers, save_dtype=dtype)
 
     save_activations(
         result,

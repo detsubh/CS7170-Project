@@ -148,10 +148,13 @@ probe:
     model: ['CogVideoX-2b', 'Video-repa-2b'] #should be only from the list ['CogVideoX-2b', 'Video-repa-2b']
     #train_root: /path/to/cache/phys2/ # subfolder should be model_mode
     #test_root: /path/to/cache/phys2/ # None for phys2
-    train_root: /path/to/cache/physion_pp/
-    test_root: /path/to/cache/physion_pp/
+    train_root: /courses/CS7170.202710/students/de.t/code/cached_data/physion_pp/
+    test_root: /courses/CS7170.202710/students/de.t/code/cached_data/physion_pp/
     intphy2_metadata_path: /path/to/cache/phys2/metadata.csv # phys2 only: one metadata.csv (raw IntPhys2 or cache format) for all models and modes, instead of each <model>_<mode>/Main/metadata.csv; null to use those
-    result_output_root: /path/to/probe_results
+    result_output_root: /courses/CS7170.202710/students/de.t/items/probe_results/
+    # fw_noised caches written per seed (<model>_fw_noised/<seed>/<split>, a gaussian_seed list in cache_data):
+    # the seed folder to probe; null works only when there is a single seed folder. Results files get a _seed<seed> suffix.
+    fw_seed: null
     cv_folds: 4 # number of cross-validation folds to be used only with phys2 dataset
     cv_seed: 42 # seed for the phys2 cross-validation folds and early-stopping validation split (unused for physion_pp)
   train:

@@ -14,7 +14,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from utils import LOGGER
+from models.videomae.utils import LOGGER
 
 
 # The encoder groups 2 frames x 16 x 16 pixels into one token.
@@ -29,26 +29,43 @@ IMAGENET_STD = (0.229, 0.224, 0.225)
 def load_video_tensor(
     video_path: str,
     num_frames: Optional[int] = None,
+    end_frame: Optional[int] = None,
 ) -> torch.Tensor:
     """
     Read a video file into a uint8 tensor of shape (1, frames, 3, H, W).
 
-    If num_frames is set, num_frames frames are sampled uniformly across the
-    whole video, always including the first and last frames.
+    If end_frame is set, the video is first trimmed to its frames
+    [0, end_frame), i.e. end_frame itself is excluded. If num_frames is set,
+    num_frames frames are then sampled uniformly across the (trimmed) video,
+    always including its first and last frames.
     """
     from diffusers.utils import load_video
 
     frames = load_video(video_path)
     total_frames = len(frames)
 
-    if num_frames is not None:
-        if total_frames < num_frames:
-            raise ValueError(
-                f"{video_path} has {total_frames} frames, "
-                f"but {num_frames} were requested."
+    if end_frame is not None:
+        end_frame = int(end_frame)
+
+        if end_frame > total_frames:
+            LOGGER.warning(
+                "%s has %d frames, fewer than end_frame=%d; using all of them.",
+                video_path,
+                total_frames,
+                end_frame,
             )
 
-        indices = np.linspace(0, total_frames - 1, num_frames).round().astype(int)
+        frames = frames[:end_frame]
+
+    if num_frames is not None:
+        if len(frames) < num_frames:
+            raise ValueError(
+                f"{video_path} has {len(frames)} frames"
+                + (f" before frame {end_frame}" if end_frame is not None else "")
+                + f", but {num_frames} were requested."
+            )
+
+        indices = np.linspace(0, len(frames) - 1, num_frames).round().astype(int)
         frames = [frames[i] for i in indices]
 
     array = np.stack([np.asarray(frame.convert("RGB")) for frame in frames])
@@ -163,10 +180,17 @@ def preprocess_video(
     return ((video - mean) / std).contiguous()
 
 
-def load_and_preprocess(video_path: str, config) -> torch.Tensor:
-    """Decode, sample, and preprocess one video with a ModelConfig's settings."""
+def load_and_preprocess(
+    video_path: str, config, end_frame: Optional[int] = None
+) -> torch.Tensor:
+    """
+    Decode, sample, and preprocess one video with a ModelConfig's settings;
+    with end_frame, only the frames before it are sampled from.
+    """
     return preprocess_video(
-        load_video_tensor(video_path, num_frames=config.num_frames),
+        load_video_tensor(
+            video_path, num_frames=config.num_frames, end_frame=end_frame
+        ),
         height=config.height,
         width=config.width,
         resize_mode=config.resize_mode,

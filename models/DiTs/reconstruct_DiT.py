@@ -55,21 +55,21 @@ from diffusers.utils import export_to_video
 from diffusers.utils.torch_utils import randn_tensor
 from tqdm.auto import tqdm
 
-from diffusion import (
+from models.DiTs.diffusion import (
     encode_text,
     encode_video,
     get_rotary_emb,
     noise_statistics,
     predict_noise,
 )
-from utils import (
+from models.DiTs.utils import (
     DEFAULT_CONFIG_PATH,
     LOGGER,
     load_config_pipeline,
     load_inference_config,
     make_generator,
 )
-from video_processing import load_video_tensor, preprocess_video
+from models.DiTs.video_processing import load_video_tensor, preprocess_video
 
 
 SAVE_DTYPES = {

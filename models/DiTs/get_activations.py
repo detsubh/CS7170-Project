@@ -24,9 +24,9 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 import torch
 
-from diffusion import add_noise, encode_text, encode_video, get_rotary_emb
-from inference import build_arg_parser as build_inference_arg_parser
-from utils import (
+from models.DiTs.diffusion import add_noise, encode_text, encode_video, get_rotary_emb
+from models.DiTs.inference import build_arg_parser as build_inference_arg_parser
+from models.DiTs.utils import (
     LOGGER,
     load_config_pipeline,
     load_inference_config,
@@ -34,7 +34,7 @@ from utils import (
     make_generator,
     print_transformer_structure,
 )
-from video_processing import load_video_tensor, preprocess_video
+from models.DiTs.video_processing import load_video_tensor, preprocess_video
 
 
 DEFAULT_ACT_CONFIG_PATH = Path(__file__).with_name("act_args.yaml")

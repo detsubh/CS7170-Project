@@ -10,9 +10,9 @@ released VideoMAEv2 .pth checkpoint (e.g. vit_b_k710_dl_from_giant.pth).
 
 import logging
 import re
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, fields
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Sequence, Tuple, Union
 
 import torch
 import yaml
@@ -25,7 +25,11 @@ logging.basicConfig(
 
 LOGGER = logging.getLogger("videomaev2")
 
-DEFAULT_CONFIG_PATH = Path(__file__).with_name("model_args.yaml")
+DEFAULT_CONFIG_PATH = Path(__file__).with_name("args.yaml")
+
+# Names the cache folder (<output_root>/<MODEL_NAME>/<split>) and the probe
+# results files.
+MODEL_NAME = "VideoMAEv2"
 
 # resize: squash the full frame to height x width.
 # center_crop: scale to cover height x width, then center crop.
@@ -54,16 +58,19 @@ class ModelConfig:
     width: int = 240
     resize_mode: str = "resize"
     print_model_structure: bool = False
-    # Input video for get_activations.py (from input.video_path).
+    # Input video for get_activations.py (from get_activations.video_path).
     video_path: str = ""
 
 
 @dataclass
 class ActivationConfig:
-    """Settings for get_activations.py, from the activations section."""
+    """Settings for get_activations.py, from the get_activations section."""
 
     features_dir: str = "./features"
-    layers: List[int] = field(default_factory=lambda: list(range(12)))
+    # Block indices or "all" (see resolve_layers).
+    layers: Union[str, List[int]] = "all"
+    # Also read by load_model_config.
+    video_path: str = ""
 
 
 def load_yaml(config_path: str) -> Dict[str, Any]:
@@ -96,14 +103,16 @@ def _build(cls, settings: Dict[str, Any], section: str, config_path: str):
 def load_model_config(config_path: str) -> ModelConfig:
     """
     Build a ModelConfig from the model section of the YAML, plus
-    input.video_path. Missing keys keep their defaults.
+    get_activations.video_path. Missing keys keep their defaults.
     """
     data = load_yaml(config_path)
     settings = dict(data.get("model") or {})
-    video_path = (data.get("input") or {}).get("video_path")
+    video_path = (data.get("get_activations") or {}).get("video_path")
 
     if "video_path" in settings:
-        raise ValueError(f"Set the video path as input.video_path in {config_path}.")
+        raise ValueError(
+            f"Set the video path as get_activations.video_path in {config_path}."
+        )
 
     if video_path:
         settings["video_path"] = video_path
@@ -123,17 +132,35 @@ def load_model_config(config_path: str) -> ModelConfig:
 
 
 def load_activation_config(config_path: str) -> ActivationConfig:
-    """Build an ActivationConfig from the activations section of the YAML."""
-    settings = load_yaml(config_path).get("activations") or {}
-    config = _build(ActivationConfig, settings, "activations", config_path)
+    """Build an ActivationConfig from the get_activations section of the YAML."""
+    settings = load_yaml(config_path).get("get_activations") or {}
+    return _build(ActivationConfig, settings, "get_activations", config_path)
 
-    if not isinstance(config.layers, list) or not config.layers:
+
+def resolve_layers(layers: Union[str, int, Sequence[int]], num_blocks: int) -> List[int]:
+    """Block indices from "all", one int, or a list of ints."""
+    if isinstance(layers, str):
+        if layers.strip().lower() != "all":
+            raise ValueError(f"layers must be 'all' or block indices, got {layers!r}.")
+
+        return list(range(num_blocks))
+
+    if isinstance(layers, int):
+        layers = [layers]
+
+    layers = sorted({int(layer) for layer in layers})
+
+    if not layers:
+        raise ValueError("layers must name at least one encoder block.")
+
+    invalid = [layer for layer in layers if not 0 <= layer < num_blocks]
+
+    if invalid:
         raise ValueError(
-            f"activations.layers in {config_path} must be a non-empty list "
-            "of encoder block indices."
+            f"Layers {invalid} are invalid; the encoder has {num_blocks} blocks."
         )
 
-    return config
+    return layers
 
 
 def parse_dtype(dtype_name: str) -> torch.dtype:
@@ -238,7 +265,7 @@ def load_model(config: ModelConfig):
     the selected device. The classification head (fc_norm, head) in the
     checkpoint is skipped. Returns (model, device, dtype).
     """
-    from videomaev2_vit import build_encoder
+    from models.videomae.videomaev2_vit import build_encoder
 
     device, dtype = resolve_device_and_dtype(config.dtype)
 

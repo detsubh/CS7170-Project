@@ -29,11 +29,24 @@ FEATURE_MARKERS = {"collapsed": "o", "temporal": "s"}
 FEATURE_COLORS = {"collapsed": "C2", "temporal": "C1"}
 PAIR_KEYS = ["noising", "noise_pct", "layer", "feature"]      # one probe of a model
 X_AXES = [("noise_pct", "noise level (%)", "layers"), ("layer", "DiT block", "noise levels")]
-# per-category (scenario) column suffix in the CSVs -> display name, per dataset
+# per-category (scenario) column suffix in the CSVs -> display name, per dataset;
+# None = every category found in the CSV columns (see _discover_categories)
 DATASET_CATEGORIES = {
-    "physion_pp": {"deform_clothhit_pp": "cloth-hit", "mass_dominoes_pp": "dominoes"},
+    "physion_pp": None,
     "phys2": {c: c for c in ["continuity", "immutability", "permanence", "solidity"]},
 }
+
+
+def _discover_categories(df):
+    """{column suffix: display name} of every per-category column set in the probe CSVs.
+
+    probe.py writes test_loss_<category> for every condition, so those columns list the categories
+    (e.g. deform_clothhit_pp -> "deform clothhit").
+    """
+    prefix = "test_loss_"
+    cats = sorted(c[len(prefix):] for c in df.columns
+                  if c.startswith(prefix) and c != f"{prefix}std" and not c.endswith("_std"))
+    return {c: (c[:-3] if c.endswith("_pp") else c).replace("_", " ") for c in cats}
 
 
 def _load(paths, dataset_key):
@@ -345,7 +358,11 @@ def _category_report(df, models, metric, dataset, out_dir, categories, n_test=No
     bar_summ = summ[summ.feature == "temporal"]
     groups = [(model, f"C{mi}") for mi, model in enumerate(models)]
     x, w = np.arange(nrow), 0.8 / len(groups)
-    fig, axes = plt.subplots(1, 2, figsize=(7 + 1.6 * nrow, 4.8), sharey=True, constrained_layout=True)
+    many = nrow > 4                    # many scenarios: stack the two panels, slant the labels
+    if many:
+        fig, axes = plt.subplots(2, 1, figsize=(max(10, 1.3 * nrow), 10), sharey=True, constrained_layout=True)
+    else:
+        fig, axes = plt.subplots(1, 2, figsize=(7 + 1.6 * nrow, 4.8), sharey=True, constrained_layout=True)
     for ax, (stat, title) in zip(axes, [("mean", "mean over all probes (±1 std)"),
                                         ("max", "best probe (label: layer, noise level)")]):
         for k, (model, color) in enumerate(groups):
@@ -362,11 +379,13 @@ def _category_report(df, models, metric, dataset, out_dir, categories, n_test=No
                 ax.fill_between([i - 0.45, i + 0.45], 0.5 - hw_cat[c], 0.5 + hw_cat[c], color="0.6",
                                 alpha=0.2, lw=0, zorder=0)
         ax.axhline(0.5, c="k", lw=0.8, ls=":")
-        ax.set_xticks(x); ax.set_xticklabels([cats[c] for c in cats])
+        ax.set_xticks(x)
+        ax.set_xticklabels([cats[c] for c in cats], rotation=25 if many else 0, ha="right" if many else "center")
         ax.set_title(title)
     lo = min([(bar_summ["mean"] - bar_summ["std"]).min()] + [0.5 - h for h in hw_cat.values() if not np.isnan(h)])
     axes[0].set_ylim(lo - 0.03, bar_summ["max"].max() + 0.06)
-    axes[0].set_ylabel(label)
+    for ax in (axes if many else axes[:1]):
+        ax.set_ylabel(label)
     handles, labels = axes[0].get_legend_handles_labels()
     fig.legend(handles, labels, loc="outside lower center", ncol=len(groups), fontsize=8)
     fig.suptitle(f"{dataset} — inverse noising, temporal features: {label} per scenario"
@@ -734,6 +753,8 @@ def make_probe_report(root_dir, cog_fw, cog_inv, repa_fw, repa_inv, dataset="int
 
     # ------------------------------------------------------------------ 9-11 & T5. per-category (scenario), inverse only
     categories = DATASET_CATEGORIES.get(SUPPORTED_DATASETS[key], {})
+    if categories is None:
+        categories = _discover_categories(df)
     n_test = surprise_res["n_test_per_condition"] if surprise_res else None
     category = {lm: _category_report(df, models, lm, dataset, out_dir, categories, n_test)
                 for lm in line_plot_metrics} if categories else {}
@@ -779,7 +800,7 @@ def main():
 
     args = {
         "root_dir": root_dir,
-        "dataset": "phys2", # can be phys2 or physion_pp
+        "dataset": "physion_pp", # can be phys2 or physion_pp
         "cog_fw": "probe_metrics_CogVideoX-2b_fw_noised.csv",
         "cog_inv": "probe_metrics_CogVideoX-2b_inv_noised.csv",
         "repa_fw": "probe_metrics_Video-repa-2b_fw_noised.csv",
