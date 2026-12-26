@@ -1,11 +1,31 @@
-"""Probe-result figures and tables for CogVideoX-2b vs VideoREPA-2b, forward vs inverse noising.
+"""Probe-result tables and figures for the four feature extractors on both benchmarks.
 
-Reads probe CSVs from <root_dir>/<dataset>/ (dataset = phys2 or physion_pp); for phys2 the
-inverse-noising surprise_* files add figs 12-14 and table T6. Figures are written to
-<out_dir>/figures/.
+Models: CogVideoX-2B and VideoREPA-2B (DiTs; forward- and inverse-noised caches), VideoMAEv2 and
+V-JEPA (clean-video encoders). Benchmarks: IntPhys 2 (phys2) and Physion++ (physion_pp).
+
+Inputs: the probe.py CSVs, as paths relative to <root_dir>/<benchmark>/ (see `args` in main()).
+`all_plots_feature_type` picks the probe set used by every figure and table 1: a feature type
+(temporal = spatial_mean pooling, collapsed = mean pooling) and, for the DiTs, a noising
+(forward_noised / inverse_noised). `probe_aggregation` lists how probes are aggregated (median,
+max = best probe).
+
+Tables, each as .csv and as a captioned LaTeX table (.tex), in <root_dir>/<table_out_dir>/:
+    T1_category_performance    median and best probe per category, all four models, both benchmarks,
+                               with an average row per benchmark
+    T2_forward_vs_inverse      best probe of the DiTs, forward vs inverse noising
+    T3_temporal_vs_collapsed   best probe of all four models, temporal vs collapsed features
+
+Figures, in <root_dir>/<plot_out_dir>/ (no titles on the images; each file's caption is written
+to <plot_out_dir>/captions.txt as "<file name>: <caption>"):
+    heatmap_<metric>_<benchmark>.png            both DiTs side by side: layer x noise level
+    median_bars_<metric>.png                    median probe of every model on both benchmarks (IQR bars)
+    matched_probes_<metric>.png                 CogVideoX vs VideoREPA, matched probes, a panel per benchmark
+    noise_layer_profile_<metric>_<benchmark>.png  DiTs: metric vs noise level and vs block (mean, +-1 std)
+    forward_vs_inverse_<metric>_<benchmark>.png   DiTs: forward vs inverse noising per noise level (mean, +-1 std)
+    layerwise_median_<metric>_<benchmark>.png   median probe per layer vs relative depth, all models
+    layerwise_surprise_phys2.png                median relative surprise per layer, all models
 
     python plots.py        # set the `args` dict in main() first
-    # or: make_probe_report(root_dir, cog_fw, cog_inv, repa_fw, repa_inv, dataset="phys2", ...)
 """
 import os
 
@@ -16,783 +36,632 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.patches import Rectangle
-from scipy import stats
 
-# dataset name the user passes -> value in the CSV `dataset` column
-SUPPORTED_DATASETS = {"intphys2": "phys2", "phys2": "phys2", "physionpp": "physion_pp"}
+BENCHMARKS = {"phys2": "IntPhys 2", "physion_pp": "Physion++"}
 FEATURE_NAMES = {"mean": "collapsed", "spatial_mean": "temporal"}
-FEATURES = ["collapsed", "temporal"]
+FEATURES = ["temporal", "collapsed"]
 NOISINGS = ["forward", "inverse"]
-NOISING_COLORS = {"forward": "C3", "inverse": "C0"}
-FEATURE_STYLES = {"collapsed": "-", "temporal": "--"}
-FEATURE_MARKERS = {"collapsed": "o", "temporal": "s"}
-FEATURE_COLORS = {"collapsed": "C2", "temporal": "C1"}
-PAIR_KEYS = ["noising", "noise_pct", "layer", "feature"]      # one probe of a model
-X_AXES = [("noise_pct", "noise level (%)", "layers"), ("layer", "DiT block", "noise levels")]
-# per-category (scenario) column suffix in the CSVs -> display name, per dataset;
-# None = every category found in the CSV columns (see _discover_categories)
-DATASET_CATEGORIES = {
-    "physion_pp": None,
-    "phys2": {c: c for c in ["continuity", "immutability", "permanence", "solidity"]},
+
+# key -> (model value in the CSVs, display name, short name, is a DiT)
+MODELS = {
+    "cogx": ("CogVideoX-2b", "CogVideoX-2B", "CogX", True),
+    "repa": ("Video-repa-2b", "VideoREPA-2B", "REPA", True),
+    "mae2": ("VideoMAEv2", "VideoMAEv2", "MAE2", False),
+    "vjepa": ("VJEPA1", "V-JEPA", "VJEPA", False),
 }
+DITS = [k for k, m in MODELS.items() if m[3]]
+MODEL_COLORS = {"cogx": "C0", "repa": "C3", "mae2": "C2", "vjepa": "C4"}
+MODEL_MARKERS = {"cogx": "o", "repa": "s", "mae2": "^", "vjepa": "D"}
+NOISING_COLORS = {"forward": "C3", "inverse": "C0"}
+
+# args key of each probe-metrics file -> model key (and noising for the DiTs)
+METRIC_FILES = {"cog_fw": ("cogx", "forward"), "cog_inv": ("cogx", "inverse"),
+                "repa_fw": ("repa", "forward"), "repa_inv": ("repa", "inverse"),
+                "videomae": ("mae2", None), "vjepa": ("vjepa", None)}
+SURPRISE_FILES = {"surprise_cog_inv": ("cogx", "inverse"), "surprise_repa_inv": ("repa", "inverse"),
+                  "surprise_videomae": ("mae2", None), "surprise_vjepa": ("vjepa", None)}
+
+CATEGORY_NAMES = {
+    "continuity": "Continuity", "immutability": "Immutability", "permanence": "Permanence",
+    "solidity": "Solidity",
+    "bouncy_platform_pp": "Bouncy platform", "bouncy_wall_pp": "Bouncy wall",
+    "deform_clothhang_pp": "Cloth-hang", "deform_clothhit_pp": "Cloth-hit",
+    "friction_cloth_pp": "Friction cloth", "friction_collision_pp": "Friction collision",
+    "friction_platform_pp": "Friction platform", "mass_collision_pp": "Mass collision",
+    "mass_dominoes_pp": "Dominoes", "mass_waterpush_pp": "Water-push",
+}
+AGG_LABELS = {"median": "Median probes", "max": "Best probes", "mean": "Mean probes"}
 
 
-def _discover_categories(df):
-    """{column suffix: display name} of every per-category column set in the probe CSVs.
-
-    probe.py writes test_loss_<category> for every condition, so those columns list the categories
-    (e.g. deform_clothhit_pp -> "deform clothhit").
-    """
-    prefix = "test_loss_"
-    cats = sorted(c[len(prefix):] for c in df.columns
-                  if c.startswith(prefix) and c != f"{prefix}std" and not c.endswith("_std"))
-    return {c: (c[:-3] if c.endswith("_pp") else c).replace("_", " ") for c in cats}
-
-
-def _load(paths, dataset_key):
-    dfs = []
-    for p in paths:
-        d = pd.read_csv(p)
-        d = d[d["dataset"] == dataset_key].copy()
-        if d.empty:
-            raise ValueError(f"{p} has no rows for dataset '{dataset_key}'")
-        dfs.append(d)
-    df = pd.concat(dfs, ignore_index=True)
-    df["feature"] = df["pooling"].map(FEATURE_NAMES)
-    # Put both noising types on one 0-90 % axis: inverse files store a percentage
-    # (0..90), forward files store the timestep (0..900).
-    df["noise_pct"] = df["noise_level"].astype(float)
-    big = df.groupby("noising")["noise_level"].transform("max") > 100
-    df.loc[big, "noise_pct"] = df.loc[big, "noise_level"] / 10.0
-    df["noise_pct"] = df["noise_pct"].round().astype(int)
-    return df
-
-
-def _best(d, metric="test_auroc"):
-    return d.loc[d[metric].idxmax()]
-
-
-def _save(fig, out_dir, name):
-    fig.savefig(os.path.join(out_dir, "figures", f"{name}.png"), dpi=200)
-    plt.close(fig)
-
-
-def _std_col(d, metric):
-    c = f"{metric}_std"
-    return d[c] if c in d else pd.Series(np.nan, index=d.index)
-
+# ---------------------------------------------------------------------------- helpers
 
 def _metric_label(metric):
-    return metric.replace("test_", "test ").replace("auroc", "AUROC")
+    return {"test_auroc": "AUROC", "test_accuracy": "accuracy", "test_f1": "F1"}.get(
+        metric, metric.replace("test_", ""))
 
 
 def _metric_short(metric):
-    return metric.replace("test_", "")     # for file names, e.g. "accuracy"
+    return metric.replace("test_", "")
 
 
-def _chance_halfwidth(metric, n):
-    """95 % half-width of a chance-level score on n balanced test videos (NaN if not known)."""
-    if metric.endswith("accuracy"):
-        return 1.96 * np.sqrt(0.25 / n)
-    if metric.endswith("auroc"):                    # null std of AUROC (Mann-Whitney), n/2 per class
-        n1 = n0 = n / 2
-        return 1.96 * np.sqrt((n1 + n0 + 1) / (12 * n1 * n0))
-    return np.nan
+def _category_name(cat):
+    return CATEGORY_NAMES.get(cat, (cat[:-3] if cat.endswith("_pp") else cat).replace("_", " ").capitalize())
 
 
-def _contrast_report(df, models, metric, dataset, out_dir):
-    """Figs 5-8 and table T4 for one metric: model and noising contrasts.
+def _parse_selection(values):
+    """(feature, noising) from all_plots_feature_type, e.g. ['temporal', 'inverse_noised']."""
+    feature, noising = "temporal", "inverse"
+    for v in values or []:
+        v = str(v).strip().lower()
+        if v in FEATURES:
+            feature = v
+        elif v in ("forward", "forward_noised", "fw_noised", "fw"):
+            noising = "forward"
+        elif v in ("inverse", "inverse_noised", "inv_noised", "inv"):
+            noising = "inverse"
+        else:
+            raise ValueError(f"Unknown all_plots_feature_type entry {v!r}; use temporal/collapsed and "
+                             f"forward_noised/inverse_noised.")
+    return feature, noising
 
-    fig5  heatmap of (second model - first model) per layer x noise level
-    fig6  scatter of the two models' scores over matched probes
-    fig7  inverse - forward difference vs noise level and vs layer (one figure per feature type)
-    fig8  layer profile, collapsed vs temporal features
-    T4    distribution summary per model x noising x feature
-    """
-    label, short = _metric_label(metric), _metric_short(metric)
-    base, other = models[0], models[-1]
 
-    # matched probes: same noising, noise level, layer and feature type in both models
-    paired = df[df.model == base][PAIR_KEYS + [metric]].merge(
-        df[df.model == other][PAIR_KEYS + [metric]], on=PAIR_KEYS, suffixes=("_base", "_other"))
-    paired["diff"] = paired[f"{metric}_other"] - paired[f"{metric}_base"]
+def _load_files(root_dir, datasets, files, file_keys):
+    """One frame of every given CSV over the benchmarks, with benchmark, model_key and noising."""
+    frames = []
+    for bench in datasets:
+        for arg, (key, noising) in file_keys.items():
+            name = files.get(arg)
+            if not name:
+                continue
+            path = os.path.join(root_dir, bench, name)
+            if not os.path.exists(path):
+                print(f"Missing {path}; skipping it.")
+                continue
+            d = pd.read_csv(path)
+            d = d[d["model"] == MODELS[key][0]].copy()
+            d["benchmark"], d["model_key"], d["noising"] = bench, key, noising
+            if noising is not None and "noise_level" in d:
+                # forward files store the timestep (0..900), inverse files the step (0..90): both -> %
+                scale = 10.0 if d["noise_level"].max() > 100 else 1.0
+                d["noise_pct"] = (d["noise_level"] / scale).round().astype(int)
+            else:
+                d["noise_pct"] = np.nan
+            frames.append(d)
+    if not frames:
+        return pd.DataFrame()
+    df = pd.concat(frames, ignore_index=True)
+    df["feature"] = df["pooling"].map(FEATURE_NAMES)
+    return df
 
-    def panel_stats(d):
-        return (f"mean Δ {d['diff'].mean():+.3f}, {other} wins {(d['diff'] > 0).mean():.0%}, "
-                f"ties {(d['diff'] == 0).mean():.0%}")
 
-    # ------------------------------------------------------------------ 5. model-difference heatmaps
-    vmax = max(paired["diff"].abs().max(), 0.01)
-    fig, axes = plt.subplots(len(NOISINGS), len(FEATURES), figsize=(14, 3.6 * len(NOISINGS)),
-                             constrained_layout=True, squeeze=False)
-    for i, noising in enumerate(NOISINGS):
-        for j, feat in enumerate(FEATURES):
-            ax = axes[i, j]
-            d = paired[(paired.noising == noising) & (paired.feature == feat)]
-            g = d.pivot_table(index="noise_pct", columns="layer", values="diff")
-            im = ax.imshow(g.values, cmap="RdBu_r", vmin=-vmax, vmax=vmax, aspect="auto", origin="lower")
-            ax.set_xticks(range(0, g.shape[1], 2)); ax.set_xticklabels(g.columns[::2])
-            ax.set_yticks(range(g.shape[0])); ax.set_yticklabels([f"{n}%" for n in g.index])
-            ax.set_xlabel("DiT block"); ax.set_ylabel("noise level")
-            ax.set_title(f"{noising} · {feat}  ({panel_stats(d)})", fontsize=9.5)
-            fig.colorbar(im, ax=ax, label=f"Δ {label}")
-    fig.suptitle(f"{dataset}: {label} difference {other} − {base} by layer × noise level "
-                 f"(red = {other} better, blue = {base} better)")
-    _save(fig, out_dir, f"fig5_model_diff_heatmap_{short}")
+def _add_depth(df, blocks):
+    df["blocks"] = df["model_key"].map(blocks)
+    df["depth"] = df["layer"] / (df["blocks"] - 1)
+    return df
 
-    # ------------------------------------------------------------------ 6. model-vs-model scatter
-    # temporal features only, one panel per noising type
-    feat = "temporal"
-    tp = paired[paired.feature == feat]
-    vals = tp[[f"{metric}_base", f"{metric}_other"]]
-    lo, hi = vals.min().min(), vals.max().max()
-    pad = 0.03 * (hi - lo)
-    lo, hi = lo - pad, hi + pad
-    fig, axes = plt.subplots(1, len(NOISINGS), figsize=(5 * len(NOISINGS), 5.4), sharex=True, sharey=True,
-                             constrained_layout=True, squeeze=False)
-    for j, noising in enumerate(NOISINGS):
-        ax = axes[0, j]
-        d = tp[tp.noising == noising]
-        ax.scatter(d[f"{metric}_base"], d[f"{metric}_other"], s=9, alpha=0.4, edgecolors="none",
-                   color=NOISING_COLORS[noising], marker=FEATURE_MARKERS[feat])
-        ax.plot([lo, hi], [lo, hi], c="k", lw=0.8)
-        ax.axhline(0.5, c="k", lw=0.6, ls=":"); ax.axvline(0.5, c="k", lw=0.6, ls=":")
-        r = np.corrcoef(d[f"{metric}_base"], d[f"{metric}_other"])[0, 1]
-        ax.set(xlim=(lo, hi), ylim=(lo, hi), aspect="equal", xlabel=f"{base} {label}")
-        ax.set_title(f"{noising} noising  (r = {r:.2f})\n{panel_stats(d)}", fontsize=9)
-        if j == 0:
-            ax.set_ylabel(f"{other} {label}")
-    fig.suptitle(f"{dataset} — temporal features: {label} of matched probes (same layer, noise level)\n"
-                 f"above the diagonal = {other} better")
-    _save(fig, out_dir, f"fig6_model_scatter_{short}")
 
-    # ------------------------------------------------------------------ 7. inverse - forward difference
-    cols = ["model", "noise_pct", "layer", "feature", metric]
-    nd = df[df.noising == "inverse"][cols].merge(df[df.noising == "forward"][cols],
-                                                 on=cols[:-1], suffixes=("_inv", "_fw"))
-    nd["diff"] = nd[f"{metric}_inv"] - nd[f"{metric}_fw"]
-    for feat in FEATURES:
-        fig, axes = plt.subplots(1, 2, figsize=(13, 4.2), sharey=True, constrained_layout=True)
-        for ax, (xcol, xlabel, avg_over) in zip(
-                axes, [("noise_pct", "noise level (%)", "layers"), ("layer", "DiT block", "noise levels")]):
-            for mi, model in enumerate(models):
-                g = nd[(nd.model == model) & (nd.feature == feat)].groupby(xcol)["diff"]
-                m, s = g.mean(), g.std()
-                ax.plot(m.index, m.values, FEATURE_STYLES[feat], marker=FEATURE_MARKERS[feat], ms=3.5,
-                        color=f"C{mi}", label=model)
-                ax.fill_between(m.index, m - s, m + s, color=f"C{mi}", alpha=0.08)
-            ax.axhline(0, c="k", lw=0.8, ls=":")
-            ax.set(xlabel=xlabel, title=f"vs {xlabel.split(' (')[0]} (averaged over {avg_over})")
-        axes[0].set_ylabel(f"Δ {label} (inverse − forward)")
-        axes[0].legend(fontsize=8)
-        fig.suptitle(f"{dataset} — {feat} features: inverse − forward noising {label} "
-                     f"(> 0 = inverse better; shading = ±1 std across the averaged axis)")
-        _save(fig, out_dir, f"fig7_inverse_minus_forward_{short}_{feat}")
+def _select(df, feature, noising):
+    """The DiT rows of one noising plus every encoder row, for one feature type."""
+    keep = (df["feature"] == feature) & (df["noising"].isna() | (df["noising"] == noising))
+    return df[keep]
 
-    # ------------------------------------------------------------------ 8. layer profile, collapsed vs temporal
-    fig, axes = plt.subplots(len(NOISINGS), len(models), figsize=(6.5 * len(models), 3.8 * len(NOISINGS)),
-                             sharex=True, sharey=True, constrained_layout=True, squeeze=False)
-    for i, noising in enumerate(NOISINGS):
-        for j, model in enumerate(models):
-            ax = axes[i, j]
-            for feat in FEATURES:
-                g = df[(df.model == model) & (df.noising == noising) & (df.feature == feat)] \
-                    .groupby("layer")[metric]
-                m, s = g.mean(), g.std()
-                peak = m.idxmax()
-                ax.plot(m.index, m.values, FEATURE_STYLES[feat], marker=FEATURE_MARKERS[feat], ms=3.5,
-                        color=FEATURE_COLORS[feat], label=f"{feat} (peak L{peak}: {m[peak]:.3f})")
-                ax.fill_between(m.index, m - s, m + s, color=FEATURE_COLORS[feat], alpha=0.1)
-                ax.plot(peak, m[peak], "*", ms=12, color=FEATURE_COLORS[feat], mec="k", mew=0.6)
-            ax.axhline(0.5, c="k", lw=0.8, ls=":")
-            ax.set_title(f"{model} · {noising} noising")
-            ax.legend(fontsize=8)
-            if i == len(NOISINGS) - 1:
-                ax.set_xlabel("DiT block")
-            if j == 0:
-                ax.set_ylabel(f"{label} (mean over noise levels)")
-    fig.suptitle(f"{dataset}: {label} by layer, collapsed vs temporal features "
-                 f"(shading = ±1 std across noise levels, ★ = peak layer)")
-    _save(fig, out_dir, f"fig8_layer_profile_{short}")
 
-    # ------------------------------------------------------------------ T4. distribution summary
+def _categories(df, metric, bench):
+    """Per-category column suffixes of one benchmark, in CATEGORY_NAMES order where known."""
+    prefix = f"{metric}_"
+    d = df[df.benchmark == bench].dropna(axis=1, how="all")
+    cats = [c[len(prefix):] for c in d.columns
+            if c.startswith(prefix) and not c.endswith("_std") and c != f"{prefix}std"]
+    order = list(CATEGORY_NAMES)
+    return sorted(cats, key=lambda c: (order.index(c) if c in order else len(order), c))
+
+
+def _agg(values, how):
+    return {"median": values.median, "max": values.max, "mean": values.mean}[how]()
+
+
+def _fmt(v, std=None, bold=False):
+    if pd.isna(v):
+        return "--"
+    t = f"{v:.3f}" + (f" $\\pm$ {std:.3f}" if std is not None and not pd.isna(std) else "")
+    return f"\\textbf{{{t}}}" if bold else t
+
+
+def _write_table(table_dir, name, frame, tabular, caption, label, resize=True):
+    frame.to_csv(os.path.join(table_dir, f"{name}.csv"), index=False)
+    body = "\n".join(tabular)
+    if resize:
+        body = "\\resizebox{\\linewidth}{!}{%\n" + body + "\n}"
+    tex = ["\\begin{table}[t]", "\\centering", f"\\caption{{{caption}}}", f"\\label{{{label}}}", body,
+           "\\end{table}"]
+    with open(os.path.join(table_dir, f"{name}.tex"), "w", encoding="utf-8") as f:
+        f.write("\n".join(tex) + "\n")
+
+
+class _Figures:
+    """Saves figures and collects their captions for captions.txt."""
+
+    def __init__(self, plot_dir, captions_file):
+        self.plot_dir, self.captions_file, self.captions = plot_dir, captions_file, []
+
+    def save(self, fig, name, caption):
+        fig.savefig(os.path.join(self.plot_dir, f"{name}.png"), dpi=200)
+        plt.close(fig)
+        self.captions.append((f"{name}.png", caption))
+
+    def write_captions(self):
+        with open(os.path.join(self.plot_dir, self.captions_file), "w", encoding="utf-8") as f:
+            for name, caption in self.captions:
+                f.write(f"{name}: {caption}\n")
+
+
+def _best(d, metric):
+    return d.loc[d[metric].idxmax()]
+
+
+def _probe_location(r):
+    if MODELS[r.model_key][3]:
+        return f"L{int(r.layer)}, {int(r.noise_pct)}\\%"
+    return f"L{int(r.layer)}/{int(r.blocks)}"
+
+
+def _std(r, metric):
+    return r.get(f"{metric}_std", np.nan)
+
+
+# ---------------------------------------------------------------------------- tables
+
+def table_categories(df, datasets, feature, noising, metric, aggregations, table_dir):
+    """T1: median / best probe of every model per category, with an average row per benchmark."""
+    sel = _select(df, feature, noising)
     rows = []
-    for model in models:
-        for noising in NOISINGS:
-            for feat in FEATURES:
-                d = df[(df.model == model) & (df.noising == noising) & (df.feature == feat)]
-                v = d[metric]
-                # scores are means over CV folds, each testing different videos: use all test videos
-                n_eval = int(d["num_test"].iloc[0] * d["num_folds"].iloc[0])
-                hw = _chance_halfwidth(metric, n_eval)
-                rows.append(dict(model=model, noising=noising, feature=feat, n_probes=len(v),
-                                 mean=v.mean(), std=v.std(), median=v.median(), max=v.max(),
-                                 top5_mean=v.nlargest(5).mean(),
-                                 frac_above_0_5=(v > 0.5).mean(),
-                                 chance_band_95=hw,
-                                 frac_above_band=(v > 0.5 + hw).mean() if not np.isnan(hw) else np.nan))
-    summ = pd.DataFrame(rows)
-    summ.to_csv(os.path.join(out_dir, "tables", f"T4_summary_{short}.csv"), index=False)
+    for bench in datasets:
+        cats = _categories(sel, metric, bench)
+        block = []
+        for cat in cats:
+            row = {"benchmark": BENCHMARKS[bench], "category": _category_name(cat)}
+            for how in aggregations:
+                for key in MODELS:
+                    v = sel[(sel.benchmark == bench) & (sel.model_key == key)][f"{metric}_{cat}"].dropna()
+                    row[f"{how}_{key}"] = _agg(v, how) if len(v) else np.nan
+            block.append(row)
+        if block:
+            avg = {"benchmark": BENCHMARKS[bench], "category": "Average"}
+            avg.update(pd.DataFrame(block).drop(columns=["benchmark", "category"]).mean().to_dict())
+            rows.extend(block + [avg])
+    frame = pd.DataFrame(rows)
 
-    def pct(x):
-        return "--" if pd.isna(x) else f"{100 * x:.0f}\\%"
+    n = len(MODELS)
+    lines = ["\\begin{tabular}{ll" + ("c" * n) * len(aggregations) + "}", "\\toprule",
+             " & & " + " & ".join(f"\\multicolumn{{{n}}}{{c}}{{{AGG_LABELS.get(h, h)}}}" for h in aggregations)
+             + "\\\\",
+             " ".join(f"\\cmidrule(lr){{{3 + i * n}-{2 + (i + 1) * n}}}" for i in range(len(aggregations))),
+             "Dataset & Condition & " + " & ".join(m[2] for _ in aggregations for m in MODELS.values()) + "\\\\",
+             "\\midrule"]
+    for bi, bench in enumerate([b for b in datasets if BENCHMARKS[b] in set(frame.get("benchmark", []))]):
+        block = frame[frame.benchmark == BENCHMARKS[bench]]
+        for i, r in enumerate(block.itertuples(index=False)):
+            r = r._asdict()
+            if r["category"] == "Average":
+                lines.append("\\cmidrule(l){2-" + str(2 + n * len(aggregations)) + "}")
+            first = BENCHMARKS[bench] if i == 0 else ""
+            cells = []
+            for how in aggregations:
+                vals = [r[f"{how}_{k}"] for k in MODELS]
+                top = np.nanmax(vals) if not all(pd.isna(vals)) else np.nan
+                cells += [_fmt(v, bold=(v == top)) for v in vals]
+            lines.append(f"{first} & {r['category']} & " + " & ".join(cells) + "\\\\")
+        if bi < len(datasets) - 1:
+            lines.append("\\midrule")
+    lines += ["\\bottomrule", "\\end{tabular}"]
 
-    lines = ["\\begin{tabular}{lllcccccc}\\toprule",
-             f"Model & Noising & Feature & Mean $\\pm$ std & Median & Max & Top-5 mean & "
-             f"$>0.5$ & $>0.5+{summ.chance_band_95.iloc[0]:.3f}$\\\\\\midrule"
-             if not summ.chance_band_95.isna().all() else
-             "Model & Noising & Feature & Mean $\\pm$ std & Median & Max & Top-5 mean & $>0.5$ & --\\\\\\midrule"]
-    for r in summ.itertuples():
-        lines.append(f"{r.model} & {r.noising} & {r.feature} & {r.mean:.3f} $\\pm$ {r.std:.3f} & "
-                     f"{r.median:.3f} & {r.max:.3f} & {r.top5_mean:.3f} & "
-                     f"{pct(r.frac_above_0_5)} & {pct(r.frac_above_band)}\\\\")
-    lines.append("\\bottomrule\\end{tabular}")
-    open(os.path.join(out_dir, "tables", f"T4_summary_{short}.tex"), "w").write("\n".join(lines))
-    return summ
-
-
-def _infer_n_test(df, cat):
-    """Number of test videos of one category, read off the accuracy granularity (k / n).
-
-    Only possible with a single split (num_folds == 1); NaN otherwise.
-    """
-    col = f"test_accuracy_{cat}"
-    if col not in df or (df["num_folds"] > 1).any():
-        return np.nan
-    v = df[col].dropna().to_numpy()
-    for n in range(2, int(df["num_test"].max()) + 1):
-        if np.all(np.abs(v * n - np.round(v * n)) < 1e-3):
-            return n
-    return np.nan
-
-
-def _category_report(df, models, metric, dataset, out_dir, categories, n_test=None):
-    """Figs 9-11 and table T5 for one metric, per dataset category (scenario); inverse noising only.
-
-    n_test : optional {category: number of test videos}, for the chance band; otherwise inferred from
-             the accuracy granularity (single split only, see _infer_n_test).
-
-    fig9   metric vs noise level and vs layer per category, one line per model (one figure per feature type)
-    fig10  bar plot of the absolute metric per category, model and feature: mean over probes and best probe
-    fig11  layer profile per category and model, collapsed vs temporal features
-    T5     distribution summary per category x model x feature (backs fig10)
-    """
-    label, short = _metric_label(metric), _metric_short(metric)
-    cats = {c: name for c, name in categories.items() if f"{metric}_{c}" in df}
-    if not cats:
-        print(f"No per-category columns for {metric}; skipping the category plots.")
-        return None
-    inv = df[df.noising == "inverse"]
-    ccol = {c: f"{metric}_{c}" for c in cats}
-    n_cat = {c: (n_test or {}).get(c, _infer_n_test(inv, c)) for c in cats}
-    hw_cat = {c: _chance_halfwidth(metric, n_cat[c]) for c in cats}
-    nrow = len(cats)
-
-    def cat_title(c):
-        return f"{cats[c]} (n = {n_cat[c]})" if not np.isnan(n_cat[c]) else cats[c]
-
-    def chance(ax, c):
-        ax.axhline(0.5, c="k", lw=0.8, ls=":")
-        if not np.isnan(hw_cat[c]):
-            ax.axhspan(0.5 - hw_cat[c], 0.5 + hw_cat[c], color="0.6", alpha=0.15, lw=0, zorder=0)
-
-    band_note = "grey band = 95 % chance range" if not all(np.isnan(h) for h in hw_cat.values()) else ""
-
-    # ------------------------------------------------------------------ 9. per-category line plots
-    for feat in FEATURES:
-        fig, axes = plt.subplots(nrow, 2, figsize=(13, 3.6 * nrow), sharey=True,
-                                 constrained_layout=True, squeeze=False)
-        for i, c in enumerate(cats):
-            for j, (xcol, xlabel, avg_over) in enumerate(X_AXES):
-                ax = axes[i, j]
-                for mi, model in enumerate(models):
-                    g = inv[(inv.model == model) & (inv.feature == feat)].groupby(xcol)[ccol[c]]
-                    m, s = g.mean(), g.std()
-                    ax.plot(m.index, m.values, FEATURE_STYLES[feat], marker=FEATURE_MARKERS[feat], ms=3,
-                            color=f"C{mi}", label=model)
-                    ax.fill_between(m.index, m - s, m + s, color=f"C{mi}", alpha=0.08)
-                chance(ax, c)
-                ax.set_title(f"{cat_title(c)}: vs {xlabel.split(' (')[0]} (averaged over {avg_over})")
-                if i == nrow - 1:
-                    ax.set_xlabel(xlabel)
-                if j == 0:
-                    ax.set_ylabel(label)
-        axes[0, 0].legend(fontsize=8)
-        fig.suptitle(f"{dataset} — inverse noising, {feat} features: {label} per scenario\n"
-                     f"(shading = ±1 std across the averaged axis; {band_note})")
-        _save(fig, out_dir, f"fig9_category_{short}_{feat}")
-
-    # ------------------------------------------------------------------ T5. per-category summary
-    rows = []
-    for c in cats:
-        for model in models:
-            for feat in FEATURES:
-                d = inv[(inv.model == model) & (inv.feature == feat)]
-                v = d[ccol[c]]
-                b = d.loc[v.idxmax()]
-                hw = hw_cat[c]
-                rows.append(dict(category=cats[c], model=model, feature=feat,
-                                 n_test=n_cat[c], n_probes=len(v), mean=v.mean(), std=v.std(),
-                                 median=v.median(), max=v.max(), best_layer=int(b.layer),
-                                 best_noise_pct=int(b.noise_pct), top5_mean=v.nlargest(5).mean(),
-                                 frac_above_0_5=(v > 0.5).mean(), chance_band_95=hw,
-                                 frac_above_band=(v > 0.5 + hw).mean() if not np.isnan(hw) else np.nan))
-    summ = pd.DataFrame(rows)
-    summ.to_csv(os.path.join(out_dir, "tables", f"T5_category_summary_{short}.csv"), index=False)
-
-    def pct(x):
-        return "--" if pd.isna(x) else f"{100 * x:.0f}\\%"
-
-    lines = ["\\begin{tabular}{lllccccc}\\toprule",
-             "Scenario & Model & Feature & Mean $\\pm$ std & Max (layer, noise) & Top-5 mean & "
-             "$>0.5$ & $>$ chance band\\\\\\midrule"]
-    for r in summ.itertuples():
-        lines.append(f"{r.category} & {r.model} & {r.feature} & {r.mean:.3f} $\\pm$ {r.std:.3f} & "
-                     f"{r.max:.3f} (L{r.best_layer}, {r.best_noise_pct}\\%) & {r.top5_mean:.3f} & "
-                     f"{pct(r.frac_above_0_5)} & {pct(r.frac_above_band)}\\\\")
-    lines.append("\\bottomrule\\end{tabular}")
-    open(os.path.join(out_dir, "tables", f"T5_category_summary_{short}.tex"), "w").write("\n".join(lines))
-
-    # ------------------------------------------------------------------ 10. absolute metric bar plots
-    # temporal features only
-    bar_summ = summ[summ.feature == "temporal"]
-    groups = [(model, f"C{mi}") for mi, model in enumerate(models)]
-    x, w = np.arange(nrow), 0.8 / len(groups)
-    many = nrow > 4                    # many scenarios: stack the two panels, slant the labels
-    if many:
-        fig, axes = plt.subplots(2, 1, figsize=(max(10, 1.3 * nrow), 10), sharey=True, constrained_layout=True)
-    else:
-        fig, axes = plt.subplots(1, 2, figsize=(7 + 1.6 * nrow, 4.8), sharey=True, constrained_layout=True)
-    for ax, (stat, title) in zip(axes, [("mean", "mean over all probes (±1 std)"),
-                                        ("max", "best probe (label: layer, noise level)")]):
-        for k, (model, color) in enumerate(groups):
-            sub = bar_summ[bar_summ.model == model].set_index("category").loc[[cats[c] for c in cats]]
-            pos = x + (k - (len(groups) - 1) / 2) * w
-            bars = ax.bar(pos, sub[stat], w, yerr=sub["std"] if stat == "mean" else None, capsize=3,
-                          color=color, edgecolor="k", lw=0.5, label=model, error_kw=dict(lw=0.8))
-            for bb, r in zip(bars, sub.itertuples()):
-                top = r.mean + r.std if stat == "mean" else r.max
-                txt = f"{r.mean:.3f}" if stat == "mean" else f"{r.max:.3f}\nL{r.best_layer}, {r.best_noise_pct}%"
-                ax.text(bb.get_x() + bb.get_width() / 2, top + 0.004, txt, ha="center", va="bottom", fontsize=7)
-        for i, c in enumerate(cats):                       # per-scenario chance band
-            if not np.isnan(hw_cat[c]):
-                ax.fill_between([i - 0.45, i + 0.45], 0.5 - hw_cat[c], 0.5 + hw_cat[c], color="0.6",
-                                alpha=0.2, lw=0, zorder=0)
-        ax.axhline(0.5, c="k", lw=0.8, ls=":")
-        ax.set_xticks(x)
-        ax.set_xticklabels([cats[c] for c in cats], rotation=25 if many else 0, ha="right" if many else "center")
-        ax.set_title(title)
-    lo = min([(bar_summ["mean"] - bar_summ["std"]).min()] + [0.5 - h for h in hw_cat.values() if not np.isnan(h)])
-    axes[0].set_ylim(lo - 0.03, bar_summ["max"].max() + 0.06)
-    for ax in (axes if many else axes[:1]):
-        ax.set_ylabel(label)
-    handles, labels = axes[0].get_legend_handles_labels()
-    fig.legend(handles, labels, loc="outside lower center", ncol=len(groups), fontsize=8)
-    fig.suptitle(f"{dataset} — inverse noising, temporal features: {label} per scenario"
-                 + (f" ({band_note})" if band_note else ""))
-    _save(fig, out_dir, f"fig10_category_bars_{short}")
-
-    # ------------------------------------------------------------------ 11. per-category layer profile
-    fig, axes = plt.subplots(nrow, len(models), figsize=(6.5 * len(models), 3.6 * nrow), sharex=True,
-                             sharey=True, constrained_layout=True, squeeze=False)
-    for i, c in enumerate(cats):
-        for j, model in enumerate(models):
-            ax = axes[i, j]
-            for feat in FEATURES:
-                g = inv[(inv.model == model) & (inv.feature == feat)].groupby("layer")[ccol[c]]
-                m, s = g.mean(), g.std()
-                peak = m.idxmax()
-                ax.plot(m.index, m.values, FEATURE_STYLES[feat], marker=FEATURE_MARKERS[feat], ms=3,
-                        color=FEATURE_COLORS[feat], label=f"{feat} (peak L{peak}: {m[peak]:.3f})")
-                ax.fill_between(m.index, m - s, m + s, color=FEATURE_COLORS[feat], alpha=0.1)
-            chance(ax, c)
-            ax.set_title(f"{cat_title(c)} · {model}")
-            ax.legend(fontsize=7)
-            if i == nrow - 1:
-                ax.set_xlabel("DiT block")
-            if j == 0:
-                ax.set_ylabel(f"{label} (mean over noise levels)")
-    fig.suptitle(f"{dataset} — inverse noising: {label} by layer per scenario, collapsed vs temporal features\n"
-                 f"(shading = ±1 std across noise levels" + (f"; {band_note})" if band_note else ")"))
-    _save(fig, out_dir, f"fig11_category_layer_profile_{short}")
-    return {"summary": summ}
+    label = _metric_label(metric)
+    noising_txt = f"{noising}-noised DiT activations" if noising else "DiT activations"
+    caption = (f"Linear-probe test {label} per physics condition for every model ({feature} features; "
+               f"{noising_txt}). " + "; ".join(
+                   f"{AGG_LABELS.get(h, h)}: the {'best probe' if h == 'max' else h} over all probes "
+                   f"(all layers, and all noise levels for the DiTs)" for h in aggregations)
+               + ". Average rows give the mean over the benchmark's conditions; the best model per row "
+                 "and group is in bold.")
+    _write_table(table_dir, "T1_category_performance", frame, lines, caption, "tab:category_performance")
+    return frame
 
 
-def _bh_fdr(p):
-    """Benjamini-Hochberg adjusted p-values (q-values)."""
-    p = np.asarray(p, dtype=float)
-    order = np.argsort(p)
-    q = p[order] * len(p) / np.arange(1, len(p) + 1)
-    q = np.minimum.accumulate(q[::-1])[::-1]
-    out = np.empty_like(q)
-    out[order] = np.minimum(q, 1.0)
+def _best_probe_table(rows_spec, sel_of, datasets, select_metric):
+    """Rows of best-probe results: rows_spec = [(label columns dict, model_key, selection)]."""
+    out = []
+    for labels, key, selection in rows_spec:
+        row, best = dict(labels), {}
+        for bench in datasets:
+            d = sel_of(selection)
+            d = d[(d.benchmark == bench) & (d.model_key == key)].dropna(subset=[select_metric])
+            if d.empty:
+                continue
+            b = _best(d, select_metric)
+            best[bench] = b
+            row.update({f"{bench}_accuracy": b.test_accuracy, f"{bench}_accuracy_std": _std(b, "test_accuracy"),
+                        f"{bench}_auroc": b.test_auroc, f"{bench}_auroc_std": _std(b, "test_auroc"),
+                        f"{bench}_layer": int(b.layer), f"{bench}_blocks": int(b.blocks),
+                        f"{bench}_noise_pct": b.noise_pct})
+        out.append((row, best))
     return out
 
 
-def _surprise_report(sum_paths, scene_paths, dataset_key, dataset, out_dir):
-    """Relative surprise (IntPhys2), inverse noising only: figs 12-14 and table T6.
-
-    Relative surprise of a scene = z(impossible) - z(possible), z = the probe's log-odds that a video is
-    impossible (rel_surprise_logit; rel_surprise_sigmoid is the same on the probability scale). > 0 means
-    the probe finds the impossible video more surprising.
-    sum_paths   : per-probe summary CSVs (relative_surprise_<model>_inv_noised.csv)
-    scene_paths : per-scene CSVs (relative_surprise_scenes_<model>_inv_noised.csv)
-
-    fig12  relative surprise vs layer, one line per model (panels: collapsed / temporal features)
-    fig13  relative surprise vs layer per physics condition (panels: feature x model)
-    fig14  per-scene relative surprise, first vs second model (temporal features)
-    T6     summary per model x feature: mean surprise, share of probes > 0 and significant (paired t-test
-           over scenes, BH-FDR q < 0.05 over all inverse probes), share of scenes > 0, best probe, and
-           mean surprise per condition
-    """
-    s = _load(sum_paths, dataset_key)
-    sc = _load(scene_paths, dataset_key)
-    s, sc = s[s.noising == "inverse"], sc[sc.noising == "inverse"]
-    models = list(dict.fromkeys(s["model"]))
-    conds = [c for c in DATASET_CATEGORIES["phys2"] if f"rel_surprise_logit_{c}" in s]
-    n_scene_cond = sc.groupby("condition")["SceneIndex"].nunique()
-    cond_colors = {c: plt.cm.tab10(i + 2) for i, c in enumerate(conds)}
-    ylabel = "relative surprise (logit)\nimpossible − possible"
-
-    # one row per probe, from the scene file: paired t-test of the scenes' relative surprise against 0
-    k = ["model", "noise_pct", "layer", "feature"]
-    pp = sc.groupby(k).agg(rel_logit=("rel_surprise_logit", "mean"), sd=("rel_surprise_logit", "std"),
-                           n=("rel_surprise_logit", "size"),
-                           frac_scenes_pos=("rel_surprise_logit", lambda v: (v > 0).mean())).reset_index()
-    pp["t"] = pp["rel_logit"] / (pp["sd"] / np.sqrt(pp["n"]))
-    pp["q"] = _bh_fdr(2 * stats.t.sf(pp["t"].abs(), pp["n"] - 1))
-    n_scenes = int(pp["n"].iloc[0])
-
-    # ------------------------------------------------------------------ 12. relative surprise vs layer
-    fig, axes = plt.subplots(1, len(FEATURES), figsize=(13, 4.4), sharey=True, constrained_layout=True)
-    for ax, feat in zip(axes, FEATURES):
-        for mi, model in enumerate(models):
-            g = s[(s.model == model) & (s.feature == feat)].groupby("layer")["rel_surprise_logit"]
-            m, sd = g.mean(), g.std()
-            ax.plot(m.index, m.values, FEATURE_STYLES[feat], marker=FEATURE_MARKERS[feat], ms=3,
-                    color=f"C{mi}", label=model)
-            ax.fill_between(m.index, m - sd, m + sd, color=f"C{mi}", alpha=0.1)
-        ax.axhline(0, c="k", lw=0.8, ls=":")
-        ax.set(title=f"{feat} features", xlabel="DiT block")
-    axes[0].set_ylabel(ylabel)
-    axes[0].legend(fontsize=8)
-    fig.suptitle(f"{dataset} — inverse noising: relative surprise by layer ({n_scenes} scenes; "
-                 f"mean over noise levels, shading = ±1 std)")
-    _save(fig, out_dir, "fig12_surprise_by_layer")
-
-    # ------------------------------------------------------------------ 13. per physics condition
-    fig, axes = plt.subplots(len(FEATURES), len(models), figsize=(6.5 * len(models), 3.8 * len(FEATURES)),
-                             sharex=True, sharey=True, constrained_layout=True, squeeze=False)
-    for i, feat in enumerate(FEATURES):
-        for j, model in enumerate(models):
-            ax = axes[i, j]
-            d = s[(s.model == model) & (s.feature == feat)]
-            for c in conds:
-                m = d.groupby("layer")[f"rel_surprise_logit_{c}"].mean()
-                ax.plot(m.index, m.values, FEATURE_STYLES[feat], marker=FEATURE_MARKERS[feat], ms=3,
-                        color=cond_colors[c], label=f"{c} ({n_scene_cond.get(c, '?')} scenes)")
-            ax.axhline(0, c="k", lw=0.8, ls=":")
-            ax.set_title(f"{model} · {feat} features")
-            if i == len(FEATURES) - 1:
-                ax.set_xlabel("DiT block")
-            if j == 0:
-                ax.set_ylabel(ylabel)
-    axes[0, 0].legend(fontsize=8)
-    fig.suptitle(f"{dataset} — inverse noising: relative surprise by layer per physics condition "
-                 f"(mean over noise levels)")
-    _save(fig, out_dir, "fig13_surprise_conditions_by_layer")
-
-    # ------------------------------------------------------------------ 14. per-scene agreement of the models
-    base, other = models[0], models[-1]
-    per_scene = sc[sc.feature == "temporal"].groupby(["SceneIndex", "condition", "model"])["rel_surprise_logit"] \
-        .mean().unstack("model").reset_index()
-    r = np.corrcoef(per_scene[base], per_scene[other])[0, 1]
-    lo, hi = per_scene[[base, other]].min().min(), per_scene[[base, other]].max().max()
-    pad = 0.05 * (hi - lo)
-    lo, hi = lo - pad, hi + pad
-    fig, ax = plt.subplots(figsize=(6.8, 6.6), constrained_layout=True)
-    for c in conds:
-        e = per_scene[per_scene.condition == c]
-        ax.scatter(e[base], e[other], s=16, alpha=0.75, color=cond_colors[c], edgecolors="none", label=c)
-    ax.plot([lo, hi], [lo, hi], c="k", lw=0.8)
-    ax.axhline(0, c="k", lw=0.6, ls=":"); ax.axvline(0, c="k", lw=0.6, ls=":")
-    ax.set(xlim=(lo, hi), ylim=(lo, hi), aspect="equal",
-           xlabel=f"{base}: relative surprise (logit)", ylabel=f"{other}: relative surprise (logit)")
-    ax.set_title(f"r = {r:.3f};  scenes with surprise > 0: {base} {(per_scene[base] > 0).mean():.0%}, "
-                 f"{other} {(per_scene[other] > 0).mean():.0%}", fontsize=9)
-    ax.legend(fontsize=8, title="condition", title_fontsize=8)
-    fig.suptitle(f"{dataset} — inverse noising, temporal features: per-scene relative surprise\n"
-                 f"(mean over all layers and noise levels)", fontsize=10)
-    _save(fig, out_dir, "fig14_surprise_scene_agreement")
-
-    # ------------------------------------------------------------------ T6. summary table
-    rows = []
-    for model in models:
-        for feat in FEATURES:
-            d = s[(s.model == model) & (s.feature == feat)]
-            dp = pp[(pp.model == model) & (pp.feature == feat)]
-            b = dp.loc[dp["rel_logit"].idxmax()]
-            row = dict(model=model, feature=feat, n_probes=len(d),
-                       mean_rel_logit=d.rel_surprise_logit.mean(), mean_rel_sigmoid=d.rel_surprise_sigmoid.mean(),
-                       mean_fold_std=d.rel_surprise_logit_std.mean() if "rel_surprise_logit_std" in d else np.nan,
-                       frac_probes_pos=(d.rel_surprise_logit > 0).mean(),
-                       frac_probes_sig=((dp.q < 0.05) & (dp.t > 0)).mean(),
-                       frac_scenes_pos=dp.frac_scenes_pos.mean(),
-                       best_layer=int(b.layer), best_noise_pct=int(b.noise_pct),
-                       best_rel_logit=b.rel_logit, best_t=b.t)
-            row.update({f"rel_logit_{c}": d[f"rel_surprise_logit_{c}"].mean() for c in conds})
-            rows.append(row)
-    summ = pd.DataFrame(rows)
-    summ.to_csv(os.path.join(out_dir, "tables", "T6_surprise_summary.csv"), index=False)
-
-    lines = ["% inverse noising; significance: paired t-test over scenes, BH-FDR q < 0.05 over all probes;",
-             "% best probe is picked on the same scenes it is scored on (optimistic).",
-             "\\begin{tabular}{ll" + "c" * (6 + len(conds)) + "}\\toprule",
-             "Model & Feature & Rel.\\ surprise & $\\Delta P$ & Probes $>0$ & Sig.\\ probes & Scenes $>0$ & "
-             "Best (layer, noise) & " + " & ".join(c.capitalize() for c in conds) + "\\\\\\midrule"]
-    for r_ in summ.itertuples():
-        cond_cells = " & ".join(f"{getattr(r_, f'rel_logit_{c}'):.3f}" for c in conds)
-        lines.append(f"{r_.model} & {r_.feature} & {r_.mean_rel_logit:.3f} & {r_.mean_rel_sigmoid:.3f} & "
-                     f"{100 * r_.frac_probes_pos:.0f}\\% & {100 * r_.frac_probes_sig:.0f}\\% & "
-                     f"{100 * r_.frac_scenes_pos:.1f}\\% & {r_.best_rel_logit:.3f} (L{r_.best_layer}, "
-                     f"{r_.best_noise_pct}\\%) & {cond_cells}\\\\")
-    lines.append("\\bottomrule\\end{tabular}")
-    open(os.path.join(out_dir, "tables", "T6_surprise_summary.tex"), "w").write("\n".join(lines))
-    return {"summary": summ, "per_probe": pp,
-            "n_test_per_condition": {c: 4 * int(n) for c, n in n_scene_cond.items()}}
+def _best_probe_tabular(results, datasets, label_headers):
+    nl = len(label_headers)
+    lines = ["\\begin{tabular}{" + "l" * nl + "ccc" * len(datasets) + "}", "\\toprule",
+             " & " * (nl - 1) + " & " + " & ".join(f"\\multicolumn{{3}}{{c}}{{{BENCHMARKS[b]}}}" for b in datasets)
+             + "\\\\",
+             " ".join(f"\\cmidrule(lr){{{nl + 1 + 3 * i}-{nl + 3 + 3 * i}}}" for i in range(len(datasets))),
+             " & ".join(label_headers) + " & " + " & ".join("Accuracy & AUROC & Probe" for _ in datasets) + "\\\\",
+             "\\midrule"]
+    tops = {}
+    for bench in datasets:
+        for m in ("accuracy", "auroc"):
+            vals = [row.get(f"{bench}_{m}", np.nan) for row, _ in results]
+            tops[(bench, m)] = np.nanmax(vals) if not all(pd.isna(vals)) else np.nan
+    prev = None
+    for row, best in results:
+        labels = [row[h] for h in label_headers]
+        shown = [("" if prev is not None and labels[0] == prev else labels[0])] + labels[1:]
+        prev = labels[0]
+        cells = []
+        for bench in datasets:
+            if bench not in best:
+                cells += ["--"] * 3
+                continue
+            b = best[bench]
+            cells += [_fmt(row[f"{bench}_accuracy"], row[f"{bench}_accuracy_std"],
+                           row[f"{bench}_accuracy"] == tops[(bench, "accuracy")]),
+                      _fmt(row[f"{bench}_auroc"], row[f"{bench}_auroc_std"],
+                           row[f"{bench}_auroc"] == tops[(bench, "auroc")]),
+                      _probe_location(b)]
+        lines.append(" & ".join(shown) + " & " + " & ".join(cells) + "\\\\")
+    lines += ["\\bottomrule", "\\end{tabular}"]
+    return lines
 
 
-def make_probe_report(root_dir, cog_fw, cog_inv, repa_fw, repa_inv, dataset="intphys2",
-                      out_dir="plots", heatmap_metric="test_auroc", select_metric="test_auroc",
-                      line_plot_metrics=None, surprise_cog_inv=None, surprise_repa_inv=None,
-                      surprise_scenes_cog_inv=None, surprise_scenes_repa_inv=None):
-    """Create all plots and tables.
+def table_forward_inverse(df, datasets, feature, select_metric, table_dir):
+    """T2: best probe of the DiTs under forward vs inverse noising."""
+    spec = [({"Model": MODELS[k][1], "Mode": n.capitalize()}, k, n) for k in DITS for n in NOISINGS]
+    results = _best_probe_table(spec, lambda n: _select(df, feature, n), datasets, select_metric)
+    lines = _best_probe_tabular(results, datasets, ["Model", "Mode"])
+    caption = (f"Best linear probe of the video DiTs with forward (Gaussian) vs inverse (DDIM) noising "
+               f"({feature} features), selected by test {_metric_label(select_metric)}. Probe = DiT block "
+               f"and noise level of the best probe; IntPhys 2 values are mean $\\pm$ std over the "
+               f"cross-validation folds. The best value per column is in bold.")
+    _write_table(table_dir, "T2_forward_vs_inverse", pd.DataFrame([r for r, _ in results]), lines,
+                 caption, "tab:forward_vs_inverse")
 
-    root_dir          : folder holding one subfolder of probe CSVs per dataset (<root_dir>/<dataset>/);
-                        results go to <root_dir>/<out_dir>/<dataset>/.
-    cog_fw / cog_inv / repa_fw / repa_inv : CSV file names inside <root_dir>/<dataset>/.
-    dataset           : dataset name: phys2 (IntPhys2) or physion_pp.
-    out_dir           : name of the plot folder inside root_dir.
-    heatmap_metric    : metric shown in the layer x noise heatmaps.
-    select_metric     : metric used to pick the best probe (test AUROC).
-    line_plot_metrics : list of metrics for the line plots (figs 3 & 4; one figure per metric and
-                        per feature type), the contrast figures 5-8 and table T4 (see
-                        _contrast_report), and the per-category (scenario) figures 9-11 and
-                        table T5, inverse noising only (see _category_report). Defaults to [heatmap_metric].
-    surprise_cog_inv / surprise_repa_inv : phys2 only: per-probe relative-surprise CSVs (inverse noising),
-                        inside <root_dir>/<dataset>/.
-    surprise_scenes_cog_inv / surprise_scenes_repa_inv : phys2 only: per-scene relative-surprise CSVs
-                        (inverse noising). With all four: figs 12-14 and table T6 (see _surprise_report),
-                        and the per-condition chance band of figs 9-11 / T5. None skips them.
-    """
-    line_plot_metrics = list(line_plot_metrics or [heatmap_metric])
-    key = dataset.lower().replace("-", "").replace("_", "")
-    if key not in SUPPORTED_DATASETS:
-        raise NotImplementedError(f"Unsupported dataset '{dataset}'; use phys2 or physion_pp.")
-    data_dir = os.path.join(root_dir, dataset)
-    out_dir = os.path.join(root_dir, out_dir, dataset)
-    os.makedirs(os.path.join(out_dir, "figures"), exist_ok=True)
-    os.makedirs(os.path.join(out_dir, "tables"), exist_ok=True)
 
-    csv_paths = [os.path.join(data_dir, f) for f in (cog_fw, cog_inv, repa_fw, repa_inv)]
-    df = _load(csv_paths, SUPPORTED_DATASETS[key])
-    models = list(dict.fromkeys(df["model"]))          # keeps CogVideoX first
-    plt.rcParams.update({"font.size": 10, "axes.spines.top": False, "axes.spines.right": False})
-    metric_label = _metric_label(heatmap_metric)
+def table_temporal_collapsed(df, datasets, noising, select_metric, table_dir):
+    """T3: best probe of every model with temporal vs collapsed features."""
+    spec = [({"Model": MODELS[k][1], "Feature": f.capitalize()}, k, f) for k in MODELS for f in FEATURES]
+    results = _best_probe_table(spec, lambda f: _select(df, f, noising), datasets, select_metric)
+    lines = _best_probe_tabular(results, datasets, ["Model", "Feature"])
+    caption = (f"Best linear probe of every model with temporal (spatial mean per temporal chunk) vs "
+               f"collapsed (mean over all tokens) features, selected by test {_metric_label(select_metric)}; "
+               f"the DiTs use {noising}-noised activations. Probe = block and noise level (DiTs) or "
+               f"block/number of blocks (encoders); IntPhys 2 values are mean $\\pm$ std over the "
+               f"cross-validation folds. The best value per column is in bold.")
+    _write_table(table_dir, "T3_temporal_vs_collapsed", pd.DataFrame([r for r, _ in results]), lines,
+                 caption, "tab:temporal_vs_collapsed")
 
-    # ------------------------------------------------------------------ 1. heatmaps
-    heat_rows = []
-    for noising in NOISINGS:
-        dn = df[df.noising == noising]
-        vmax = max(abs(dn[heatmap_metric] - 0.5).max(), 0.05)
-        best_overall = _best(dn, select_metric)
-        fig, axes = plt.subplots(len(models), len(FEATURES), figsize=(14, 3.6 * len(models)),
+
+# ---------------------------------------------------------------------------- figures
+
+def fig_heatmaps(df, datasets, feature, noising, metric, select_metric, figs):
+    """Layer x noise-level heatmaps of both DiTs, one image per benchmark (one panel per DiT)."""
+    sel = _select(df, feature, noising)
+    label = _metric_label(metric)
+    for bench in datasets:
+        db = sel[(sel.benchmark == bench) & sel.model_key.isin(DITS)]
+        keys = [k for k in DITS if (db.model_key == k).any()]
+        if not keys:
+            continue
+        vmax = max(abs(db[metric] - 0.5).max(), 0.05)          # one color scale for both DiTs
+        fig, axes = plt.subplots(1, len(keys), figsize=(6.2 * len(keys), 3.8), sharey=True,
                                  constrained_layout=True, squeeze=False)
-        for i, model in enumerate(models):
-            for j, feat in enumerate(FEATURES):
-                ax = axes[i, j]
-                d = dn[(dn.model == model) & (dn.feature == feat)]
-                g = d.pivot_table(index="noise_pct", columns="layer", values=heatmap_metric)
-                im = ax.imshow(g.values, cmap="RdBu_r", vmin=0.5 - vmax, vmax=0.5 + vmax,
-                               aspect="auto", origin="lower")
-                ax.set_xticks(range(0, g.shape[1], 2)); ax.set_xticklabels(g.columns[::2])
-                ax.set_yticks(range(g.shape[0])); ax.set_yticklabels([f"{n}%" for n in g.index])
-                ax.set_xlabel("DiT block"); ax.set_ylabel("noise level")
-                b = _best(d, select_metric)
-                r, c = list(g.index).index(b.noise_pct), list(g.columns).index(b.layer)
-                is_global = (model == best_overall.model) and (feat == best_overall.feature)
-                ax.add_patch(Rectangle((c - .5, r - .5), 1, 1, fill=False,
-                                       ec="gold" if is_global else "k", lw=2.5))
-                if is_global:
-                    ax.text(c, r, "★", ha="center", va="center", color="gold", fontsize=13)
-                ax.set_title(f"{model} · {feat}  (best L{b.layer}, {b.noise_pct}%: "
-                             f"AUROC {b.test_auroc:.3f}, acc {b.test_accuracy:.3f})",
-                             fontsize=9.5, fontweight="bold" if is_global else "normal")
-                fig.colorbar(im, ax=ax, label=metric_label)
-                heat_rows.append(dict(noising=noising, model=model, feature=feat, layer=int(b.layer),
-                                      noise_pct=int(b.noise_pct), timestep=int(b.timestep),
-                                      test_auroc=b.test_auroc, test_auroc_std=b.get("test_auroc_std", np.nan),
-                                      test_accuracy=b.test_accuracy,
-                                      test_accuracy_std=b.get("test_accuracy_std", np.nan),
-                                      best_in_noising=is_global))
-        fig.suptitle(f"{dataset} — {noising} noising: {metric_label} by layer × noise level "
-                     f"(box = best per panel, ★ = best for {noising} noising; selected by {select_metric})")
-        _save(fig, out_dir, f"fig1_heatmap_{noising}")
-    heat_tab = pd.DataFrame(heat_rows)
+        bests = []
+        for j, (ax, key) in enumerate(zip(axes[0], keys)):
+            d = db[db.model_key == key]
+            g = d.pivot_table(index="noise_pct", columns="layer", values=metric)
+            im = ax.imshow(g.values, cmap="RdBu_r", vmin=0.5 - vmax, vmax=0.5 + vmax, aspect="auto",
+                           origin="lower")
+            ax.set_xticks(range(0, g.shape[1], 2)); ax.set_xticklabels(g.columns[::2])
+            ax.set_yticks(range(g.shape[0])); ax.set_yticklabels([f"{int(n)}%" for n in g.index])
+            ax.set_xlabel("DiT block")
+            if j == 0:
+                ax.set_ylabel("noise level")
+            ax.set_title(MODELS[key][1], fontsize=10)
+            b = _best(d, select_metric)
+            r, c = list(g.index).index(b.noise_pct), list(g.columns).index(b.layer)
+            ax.add_patch(Rectangle((c - .5, r - .5), 1, 1, fill=False, ec="k", lw=2.5))
+            bests.append(f"{MODELS[key][1]} block {int(b.layer)}, {int(b.noise_pct)}% noise "
+                         f"({label} {b[metric]:.3f})")
+        fig.colorbar(im, ax=axes[0].tolist(), label=f"test {label}")
+        figs.save(fig, f"heatmap_{_metric_short(metric)}_{bench}",
+                  f"{BENCHMARKS[bench]}: test {label} of linear probes on "
+                  f"{' (left) and '.join(MODELS[k][1] for k in keys)} (right) by DiT block (x) and noise "
+                  f"level (y), {noising} noising, {feature} features, on a shared color scale. Red is above "
+                  f"chance (0.5), blue below. Boxes mark each model's best probe by test "
+                  f"{_metric_label(select_metric)}: " + "; ".join(bests) + ".")
 
-    # ------------------------------------------------------------------ 2. bar plot of best probes
-    best_rows = []
-    for model in models:
-        for noising in NOISINGS:
-            b = _best(df[(df.model == model) & (df.noising == noising)], select_metric)
-            best_rows.append(dict(model=model, noising=noising, feature=b.feature, layer=int(b.layer),
-                                  noise_pct=int(b.noise_pct), timestep=int(b.timestep),
-                                  test_accuracy=b.test_accuracy, test_accuracy_std=b.get("test_accuracy_std", np.nan),
-                                  test_auroc=b.test_auroc, test_auroc_std=b.get("test_auroc_std", np.nan),
-                                  train_auroc=b.train_auroc, num_test=b.num_test))
-    best_tab = pd.DataFrame(best_rows)
 
-    fig, axes = plt.subplots(1, len(models), figsize=(6 * len(models), 4.5), sharey=True,
-                             constrained_layout=True, squeeze=False)
-    metrics = [("test_accuracy", "Accuracy"), ("test_auroc", "AUROC")]
-    width, x = 0.36, np.arange(len(metrics))
-    global_best = best_tab.loc[best_tab.test_auroc.idxmax()]
-    for ax, model in zip(axes[0], models):
-        for k, noising in enumerate(NOISINGS):
-            r = best_tab[(best_tab.model == model) & (best_tab.noising == noising)].iloc[0]
-            vals = [r[m] for m, _ in metrics]
-            errs = [r[f"{m}_std"] for m, _ in metrics]
-            pos = x + (k - 0.5) * width
-            is_g = (model == global_best.model) and (noising == global_best.noising)
-            bars = ax.bar(pos, vals, width, yerr=errs, capsize=4, color=NOISING_COLORS[noising],
-                          edgecolor="gold" if is_g else "k", linewidth=2.5 if is_g else 0.6,
-                          label=f"{noising}: {r.feature}, L{r.layer}, {r.noise_pct}%")
-            for bb, v, e in zip(bars, vals, errs):
-                ax.text(bb.get_x() + bb.get_width() / 2, v + (0 if np.isnan(e) else e) + 0.005,
-                        f"{v:.3f}", ha="center", va="bottom", fontsize=8.5)
+def fig_median_bars(df, datasets, feature, noising, metric, figs):
+    """Median probe of every model on both benchmarks."""
+    sel = _select(df, feature, noising)
+    label = _metric_label(metric)
+    keys = list(MODELS)
+    x, w = np.arange(len(datasets)), 0.8 / len(keys)
+    fig, ax = plt.subplots(figsize=(3 + 2.2 * len(datasets), 4.2), constrained_layout=True)
+    summary, top = [], 0.5
+    for k, key in enumerate(keys):
+        groups = [sel[(sel.benchmark == b) & (sel.model_key == key)][metric].dropna() for b in datasets]
+        vals = [g.median() for g in groups]
+        q1 = [g.quantile(0.25) for g in groups]
+        q3 = [g.quantile(0.75) for g in groups]
+        # asymmetric whiskers: the interquartile range of the probes around the median
+        err = np.array([[v - lo for v, lo in zip(vals, q1)], [hi - v for v, hi in zip(vals, q3)]])
+        pos = x + (k - (len(keys) - 1) / 2) * w
+        bars = ax.bar(pos, vals, w, yerr=err, capsize=3, error_kw=dict(lw=0.8), color=MODEL_COLORS[key],
+                      edgecolor="k", lw=0.5, label=MODELS[key][1])
+        for bb, v, hi in zip(bars, vals, q3):
+            if not pd.isna(v):
+                ax.text(bb.get_x() + bb.get_width() / 2, hi + 0.003, f"{v:.3f}", ha="center", va="bottom",
+                        fontsize=7.5)
+        top = np.nanmax([top] + q3)
+        summary.append(f"{MODELS[key][1]} " + "/".join(
+            "--" if pd.isna(v) else f"{v:.3f} [{lo:.3f}, {hi:.3f}]" for v, lo, hi in zip(vals, q1, q3)))
+    ax.axhline(0.5, c="k", lw=0.8, ls=":")
+    ax.set_xticks(x); ax.set_xticklabels([BENCHMARKS[b] for b in datasets])
+    all_vals = sel[metric].dropna()
+    ax.set_ylim(min(0.45, all_vals.min() if len(all_vals) else 0.45), top + 0.045)
+    ax.set_ylabel(f"median test {label}")
+    ax.legend(fontsize=8, ncol=2, loc="upper right")
+    figs.save(fig, f"median_bars_{_metric_short(metric)}",
+              f"Median test {label} over all linear probes of each model on "
+              f"{' and '.join(BENCHMARKS[b] for b in datasets)} ({feature} features; DiTs: all blocks and "
+              f"noise levels, {noising} noising; encoders: all blocks). Error bars span the interquartile "
+              f"range (25th-75th percentile) of the probes. Dotted line: chance (0.5). Median [IQR] "
+              f"({' / '.join(BENCHMARKS[b] for b in datasets)}): " + "; ".join(summary) + ".")
+
+
+def fig_matched_probes(df, datasets, feature, noising, metric, figs):
+    """CogVideoX vs VideoREPA over matched probes (same noise level and layer), one panel per benchmark."""
+    base, other = DITS[0], DITS[-1]
+    label = _metric_label(metric)
+    keys = ["noise_pct", "layer"]
+    pairs = {}
+    for bench in datasets:
+        d = df[(df.benchmark == bench) & (df.feature == feature) & (df.noising == noising)]
+        p = d[d.model_key == base][keys + [metric]].merge(
+            d[d.model_key == other][keys + [metric]], on=keys, suffixes=("_base", "_other"))
+        if not p.empty:
+            p["diff"] = p[f"{metric}_other"] - p[f"{metric}_base"]
+            pairs[bench] = p
+    if not pairs:
+        return
+    fig, axes = plt.subplots(1, len(pairs), figsize=(4.8 * len(pairs), 4.9), constrained_layout=True,
+                             squeeze=False)
+    stats_txt = []
+    for j, (bench, p) in enumerate(pairs.items()):
+        ax = axes[0, j]
+        vals = p[[f"{metric}_base", f"{metric}_other"]]
+        lo, hi = vals.min().min(), vals.max().max()
+        pad = 0.03 * (hi - lo)
+        lo, hi = lo - pad, hi + pad
+        ax.scatter(p[f"{metric}_base"], p[f"{metric}_other"], s=9, alpha=0.45, edgecolors="none",
+                   color=NOISING_COLORS[noising])
+        ax.plot([lo, hi], [lo, hi], c="k", lw=0.8)
+        ax.axhline(0.5, c="k", lw=0.6, ls=":"); ax.axvline(0.5, c="k", lw=0.6, ls=":")
+        ax.set(xlim=(lo, hi), ylim=(lo, hi), aspect="equal", xlabel=f"{MODELS[base][1]} test {label}")
+        ax.set_title(BENCHMARKS[bench], fontsize=10)
+        if j == 0:
+            ax.set_ylabel(f"{MODELS[other][1]} test {label}")
+        rr = np.corrcoef(p[f"{metric}_base"], p[f"{metric}_other"])[0, 1]
+        stats_txt.append(f"{BENCHMARKS[bench]}: r = {rr:.2f}, median difference {p['diff'].median():+.3f}, "
+                         f"{MODELS[other][1]} better on {(p['diff'] > 0).mean():.0%} of probes")
+    figs.save(fig, f"matched_probes_{_metric_short(metric)}",
+              f"Test {label} of {MODELS[other][1]} vs {MODELS[base][1]} over matched probes (same noise "
+              f"level and DiT block), {noising} noising, {feature} features; one panel per benchmark. Points "
+              f"above the diagonal favour {MODELS[other][1]}; dotted lines: chance (0.5). "
+              + "; ".join(stats_txt) + ".")
+
+
+def _mean_std_line(ax, d, xcol, metric, color, marker, label, ls="--"):
+    """Mean of metric per xcol value with a +-1 std band (the spread over the averaged axis)."""
+    g = d.groupby(xcol)[metric]
+    m, sd = g.mean(), g.std()
+    ax.plot(m.index, m.values, ls, marker=marker, ms=3.5, color=color, label=label)
+    ax.fill_between(m.index, m - sd, m + sd, color=color, alpha=0.12, lw=0)
+    return m
+
+
+def fig_noise_layer_profiles(df, datasets, feature, noising, metric, figs):
+    """DiTs: metric vs noise level (mean over blocks) and vs DiT block (mean over noise levels), per benchmark."""
+    sel = _select(df, feature, noising)
+    label = _metric_label(metric)
+    for bench in datasets:
+        db = sel[(sel.benchmark == bench) & sel.model_key.isin(DITS)]
+        if db.empty:
+            continue
+        fig, axes = plt.subplots(1, 2, figsize=(12, 4.2), constrained_layout=True)
+        peaks = {}
+        for ax, (xcol, xlabel, axis_name) in zip(
+                axes, [("noise_pct", "noise level (%)", "noise level"), ("layer", "DiT block", "block")]):
+            for key in DITS:
+                d = db[db.model_key == key]
+                if d.empty:
+                    continue
+                m = _mean_std_line(ax, d, xcol, metric, MODEL_COLORS[key], MODEL_MARKERS[key], MODELS[key][1])
+                unit = "%" if xcol == "noise_pct" else ""
+                peaks.setdefault(key, []).append(f"{m.max():.3f} at {axis_name} {int(m.idxmax())}{unit}")
+            ax.axhline(0.5, c="k", lw=0.8, ls=":")
+            ax.set(xlabel=xlabel, ylabel=f"test {label}")
+        axes[0].legend(fontsize=8)
+        figs.save(fig, f"noise_layer_profile_{_metric_short(metric)}_{bench}",
+                  f"{BENCHMARKS[bench]}, {noising} noising, {feature} features: test {label} of "
+                  f"{' and '.join(MODELS[k][1] for k in DITS)}, averaged over DiT blocks per noise level "
+                  f"(left) and over noise levels per DiT block (right). Shading is ±1 std over the averaged "
+                  f"axis; dotted line: chance (0.5). Peaks: "
+                  + "; ".join(f"{MODELS[k][1]} {', '.join(v)}" for k, v in peaks.items()) + ".")
+
+
+def fig_forward_vs_inverse(df, datasets, feature, metric, figs):
+    """DiTs: forward vs inverse noising, metric per noise level (mean over blocks), one panel per DiT."""
+    label = _metric_label(metric)
+    for bench in datasets:
+        db = df[(df.benchmark == bench) & (df.feature == feature) & df.model_key.isin(DITS)]
+        keys = [k for k in DITS if (db.model_key == k).any()]
+        if not keys:
+            continue
+        fig, axes = plt.subplots(1, len(keys), figsize=(6 * len(keys), 4.2), sharey=True,
+                                 constrained_layout=True, squeeze=False)
+        notes = []
+        for j, (ax, key) in enumerate(zip(axes[0], keys)):
+            for noising in NOISINGS:
+                d = db[(db.model_key == key) & (db.noising == noising)]
+                if d.empty:
+                    continue
+                m = _mean_std_line(ax, d, "noise_pct", metric, NOISING_COLORS[noising], "o", noising)
+                notes.append(f"{MODELS[key][1]} {noising}: peak {m.max():.3f} at {int(m.idxmax())}%")
+            ax.axhline(0.5, c="k", lw=0.8, ls=":")
+            ax.set(xlabel="noise level (%)", title=MODELS[key][1])
+            if j == 0:
+                ax.set_ylabel(f"test {label} (mean over blocks)")
+            ax.legend(fontsize=8)
+        figs.save(fig, f"forward_vs_inverse_{_metric_short(metric)}_{bench}",
+                  f"{BENCHMARKS[bench]}, {feature} features: forward (Gaussian) vs inverse (DDIM) noising, test "
+                  f"{label} averaged over DiT blocks per noise level, one panel per model. Shading is ±1 std "
+                  f"over blocks; dotted line: chance (0.5). " + "; ".join(notes) + ".")
+
+
+def _layer_medians(sel, value):
+    """{model key: median of value per layer (over noise levels for the DiTs), indexed by depth}."""
+    out = {}
+    for key in MODELS:
+        d = sel[sel.model_key == key].dropna(subset=[value])
+        if d.empty:
+            continue
+        g = d.groupby("layer").agg(depth=("depth", "first"), v=(value, "median"))
+        out[key] = g
+    return out
+
+
+def fig_layerwise(df, datasets, feature, noising, metric, figs):
+    """Median probe per layer vs relative depth, all four models, one figure per benchmark."""
+    sel = _select(df, feature, noising)
+    label = _metric_label(metric)
+    for bench in datasets:
+        meds = _layer_medians(sel[sel.benchmark == bench], metric)
+        if not meds:
+            continue
+        fig, ax = plt.subplots(figsize=(7, 4.2), constrained_layout=True)
+        peaks = []
+        for key, g in meds.items():
+            ax.plot(g.depth, g.v, "-", marker=MODEL_MARKERS[key], ms=3.5, color=MODEL_COLORS[key],
+                    label=MODELS[key][1])
+            p = g.v.idxmax()
+            ax.plot(g.depth[p], g.v[p], "*", ms=13, color=MODEL_COLORS[key], mec="k", mew=0.6)
+            peaks.append(f"{MODELS[key][1]} block {p} ({g.v[p]:.3f})")
         ax.axhline(0.5, c="k", lw=0.8, ls=":")
-        ax.set_xticks(x); ax.set_xticklabels([n for _, n in metrics])
-        ax.set_ylim(0.4, max(best_tab[["test_accuracy", "test_auroc"]].max()) + 0.08)
-        ax.set_title(model); ax.legend(fontsize=8, loc="upper left")
-    has_std = best_tab[["test_accuracy_std", "test_auroc_std"]].notna().any().any()
-    axes[0, 0].set_ylabel("test score (mean ± std over folds)" if has_std else "test score")
-    fig.suptitle(f"{dataset}: best probe per noising type (selected by {select_metric}; gold edge = overall best)")
-    _save(fig, out_dir, "fig2_best_probe_bars")
+        ax.set(xlabel="relative depth (block / (blocks − 1))", ylabel=f"median test {label}", xlim=(-0.02, 1.02))
+        ax.legend(fontsize=8)
+        figs.save(fig, f"layerwise_median_{_metric_short(metric)}_{bench}",
+                  f"{BENCHMARKS[bench]}: median test {label} of the linear probes per block, against relative "
+                  f"depth so that models with different numbers of blocks align ({feature} features; DiTs: "
+                  f"median over noise levels, {noising} noising; encoders: one probe per block). Stars mark "
+                  f"each model's best block: " + "; ".join(peaks) + ". Dotted line: chance (0.5).")
 
-    # ------------------------------------------------------------------ 3 & 4. line plots
-    # one figure per metric in line_plot_metrics and per feature type (collapsed / temporal)
-    inv = df[df.noising == "inverse"]
-    layer_avg = {}
+
+def fig_layerwise_surprise(sur, feature, noising, figs):
+    """Median relative surprise per layer vs relative depth, all four models (IntPhys 2)."""
+    sel = _select(sur[sur.benchmark == "phys2"], feature, noising)
+    meds = _layer_medians(sel, "rel_surprise_logit")
+    if not meds:
+        print("No relative-surprise rows for the selected feature / noising; skipping the surprise figure.")
+        return
+    fig, ax = plt.subplots(figsize=(7, 4.2), constrained_layout=True)
+    peaks = []
+    for key, g in meds.items():
+        ax.plot(g.depth, g.v, "-", marker=MODEL_MARKERS[key], ms=3.5, color=MODEL_COLORS[key],
+                label=MODELS[key][1])
+        p = g.v.idxmax()
+        ax.plot(g.depth[p], g.v[p], "*", ms=13, color=MODEL_COLORS[key], mec="k", mew=0.6)
+        peaks.append(f"{MODELS[key][1]} block {p} ({g.v[p]:.3f})")
+    ax.axhline(0, c="k", lw=0.8, ls=":")
+    ax.set(xlabel="relative depth (block / (blocks − 1))",
+           ylabel="median relative surprise (logit)\nimpossible − possible", xlim=(-0.02, 1.02))
+    ax.legend(fontsize=8)
+    missing = [MODELS[k][1] for k in MODELS if k not in meds]
+    figs.save(fig, "layerwise_surprise_phys2",
+              f"IntPhys 2: median relative surprise per block, against relative depth ({feature} features; "
+              f"DiTs: median over noise levels, {noising} noising). Relative surprise of a scene = "
+              f"z(impossible) − z(possible), with z the probe's log-odds that a video is impossible, averaged "
+              f"over the scene's held-out pairs; > 0 means the impossible video is more surprising. Stars "
+              f"mark each model's peak: " + "; ".join(peaks) + "."
+              + (f" Not available: {', '.join(missing)}." if missing else ""))
+
+
+# ---------------------------------------------------------------------------- driver
+
+def make_probe_report(root_dir, datasets=("phys2", "physion_pp"), plot_out_dir="plots", table_out_dir="tables",
+                      captions_file="captions.txt", heatmap_metric="test_auroc", select_metric="test_auroc",
+                      line_plot_metrics=None, all_plots_feature_type=("temporal", "inverse_noised"),
+                      probe_aggregation=("median", "max"), **files):
+    """Create the three tables and the figures (see the module docstring).
+
+    root_dir  : holds one folder of probe CSVs per benchmark (<root_dir>/<benchmark>/); the tables and
+                figures go to <root_dir>/<table_out_dir> and <root_dir>/<plot_out_dir>.
+    files     : CSV paths relative to <root_dir>/<benchmark>/, keyed as in METRIC_FILES and SURPRISE_FILES
+                (cog_fw, cog_inv, repa_fw, repa_inv, videomae, vjepa, surprise_*).
+    """
+    datasets = [d for d in datasets if d in BENCHMARKS]
+    feature, noising = _parse_selection(all_plots_feature_type)
+    aggregations = [a for a in probe_aggregation if a in AGG_LABELS]
+    line_plot_metrics = list(line_plot_metrics or [heatmap_metric])
+    plot_dir = os.path.join(root_dir, plot_out_dir)
+    table_dir = os.path.join(root_dir, table_out_dir)
+    os.makedirs(plot_dir, exist_ok=True)
+    os.makedirs(table_dir, exist_ok=True)
+    plt.rcParams.update({"font.size": 10, "axes.spines.top": False, "axes.spines.right": False})
+
+    df = _load_files(root_dir, datasets, files, METRIC_FILES)
+    if df.empty:
+        raise FileNotFoundError(f"No probe CSVs found under {root_dir} for {datasets}.")
+    blocks = (df.groupby("model_key")["layer"].max() + 1).to_dict()
+    df = _add_depth(df, blocks)
+    sur = _load_files(root_dir, ["phys2"] if "phys2" in datasets else [], files, SURPRISE_FILES)
+    if not sur.empty:
+        sur = _add_depth(sur, blocks)
+
+    # tables
+    t1 = table_categories(df, datasets, feature, noising, select_metric, aggregations, table_dir)
+    table_forward_inverse(df, datasets, feature, select_metric, table_dir)
+    table_temporal_collapsed(df, datasets, noising, select_metric, table_dir)
+
+    # figures
+    figs = _Figures(plot_dir, captions_file)
+    fig_heatmaps(df, datasets, feature, noising, heatmap_metric, select_metric, figs)
     for lm in line_plot_metrics:
-        lm_label, lm_short = _metric_label(lm), _metric_short(lm)
-
-        # 3. inverse-noise metric, model comparison
-        for feat in FEATURES:
-            fig, axes = plt.subplots(1, 2, figsize=(13, 4.2), constrained_layout=True)
-            for ax, (xcol, xlabel, avg_over) in zip(
-                    axes, [("noise_pct", "noise level (%)", "layers"), ("layer", "DiT block", "noise levels")]):
-                for mi, model in enumerate(models):
-                    g = inv[(inv.model == model) & (inv.feature == feat)].groupby(xcol)[lm]
-                    m, s = g.mean(), g.std()
-                    ax.plot(m.index, m.values, FEATURE_STYLES[feat], marker=FEATURE_MARKERS[feat], ms=3.5,
-                            color=f"C{mi}", label=model)
-                    ax.fill_between(m.index, m - s, m + s, color=f"C{mi}", alpha=0.08)
-                ax.axhline(0.5, c="k", lw=0.8, ls=":")
-                ax.set(xlabel=xlabel, ylabel=lm_label,
-                       title=f"{lm_label} vs {xlabel.split(' (')[0]} (averaged over {avg_over})")
-            axes[0].legend(fontsize=8)
-            fig.suptitle(f"{dataset} — inverse noising, {feat} features: model comparison "
-                         f"(shading = ±1 std across the averaged axis)")
-            _save(fig, out_dir, f"fig3_inverse_{lm_short}_model_comparison_{feat}")
-
-        # 4. forward vs inverse metric vs noise level
-        fw_inv_rows = []
-        for feat in FEATURES:
-            fig, axes = plt.subplots(1, len(models), figsize=(6.5 * len(models), 4.2), sharey=True,
-                                     constrained_layout=True, squeeze=False)
-            for ax, model in zip(axes[0], models):
-                for noising in NOISINGS:
-                    g = df[(df.model == model) & (df.noising == noising) & (df.feature == feat)] \
-                        .groupby("noise_pct")[lm]
-                    m, s = g.mean(), g.std()
-                    ax.plot(m.index, m.values, FEATURE_STYLES[feat], marker=FEATURE_MARKERS[feat], ms=3.5,
-                            color=NOISING_COLORS[noising], label=noising)
-                    ax.fill_between(m.index, m - s, m + s, color=NOISING_COLORS[noising], alpha=0.06)
-                    for nl, v in m.items():
-                        fw_inv_rows.append({"model": model, "noising": noising, "feature": feat,
-                                            "noise_pct": nl, f"mean_{lm}": v})
-                ax.axhline(0.5, c="k", lw=0.8, ls=":")
-                ax.set(title=model, xlabel="noise level (%)")
-                ax.legend(fontsize=8)
-            axes[0, 0].set_ylabel(f"{lm_label} (mean over layers)")
-            fig.suptitle(f"{dataset} — {feat} features: forward vs inverse noising {lm_label} across noise levels")
-            _save(fig, out_dir, f"fig4_forward_vs_inverse_{lm_short}_{feat}")
-
-        # T3: layer-averaged metric per noise level (backs figs 3 & 4)
-        layer_avg[lm] = pd.DataFrame(fw_inv_rows).pivot_table(
-            index="noise_pct", columns=["model", "noising", "feature"], values=f"mean_{lm}")
-        layer_avg[lm].to_csv(os.path.join(out_dir, "tables", f"T3_layer_avg_{lm_short}_by_noise.csv"))
-
-    # ------------------------------------------------------------------ 5-8 & T4. model / noising contrasts
-    summary = {lm: _contrast_report(df, models, lm, dataset, out_dir) for lm in line_plot_metrics}
-
-    # ------------------------------------------------------------------ 12-14 & T6. relative surprise (phys2)
-    surprise_res = None
-    s_files = [surprise_cog_inv, surprise_repa_inv, surprise_scenes_cog_inv, surprise_scenes_repa_inv]
-    if SUPPORTED_DATASETS[key] == "phys2":
-        s_paths = [os.path.join(data_dir, f) for f in s_files if f]
-        missing = [p for p in s_paths if not os.path.exists(p)]
-        if len(s_paths) < len(s_files):
-            print("Skipping the relative-surprise plots: pass all four surprise_* files.")
-        elif missing:
-            print("Skipping the relative-surprise plots; missing:\n  " + "\n  ".join(missing))
-        else:
-            surprise_res = _surprise_report(s_paths[:2], s_paths[2:], SUPPORTED_DATASETS[key], dataset, out_dir)
-    elif any(s_files):
-        print(f"Relative surprise is only available for phys2; ignoring the surprise_* files for {dataset}.")
-
-    # ------------------------------------------------------------------ 9-11 & T5. per-category (scenario), inverse only
-    categories = DATASET_CATEGORIES.get(SUPPORTED_DATASETS[key], {})
-    if categories is None:
-        categories = _discover_categories(df)
-    n_test = surprise_res["n_test_per_condition"] if surprise_res else None
-    category = {lm: _category_report(df, models, lm, dataset, out_dir, categories, n_test)
-                for lm in line_plot_metrics} if categories else {}
-
-    # ------------------------------------------------------------------ tables
-    def fmt(v, s=None, bold=False):
-        t = f"{v:.3f}" + (f" $\\pm$ {s:.3f}" if s is not None and not pd.isna(s) else "")
-        return f"\\textbf{{{t}}}" if bold else t
-
-    # T1: best probe per model x noising (backs fig 2); overall best in bold
-    best_tab.to_csv(os.path.join(out_dir, "tables", "T1_best_probe_per_model_noising.csv"), index=False)
-    lines = ["\\begin{tabular}{llcccccc}\\toprule",
-             "Model & Noising & Feature & Layer & Noise & $t$ & Test Acc & Test AUROC\\\\\\midrule"]
-    for r in best_tab.itertuples():
-        g = (r.model == global_best.model) and (r.noising == global_best.noising)
-        lines.append(f"{r.model} & {r.noising} & {r.feature} & {r.layer} & {r.noise_pct}\\% & {r.timestep} & "
-                     f"{fmt(r.test_accuracy, r.test_accuracy_std, g)} & {fmt(r.test_auroc, r.test_auroc_std, g)}\\\\")
-    lines.append("\\bottomrule\\end{tabular}")
-    open(os.path.join(out_dir, "tables", "T1_best_probe_per_model_noising.tex"), "w").write("\n".join(lines))
-
-    # T2: best cell of every heatmap panel (backs fig 1)
-    heat_tab.to_csv(os.path.join(out_dir, "tables", "T2_heatmap_best_cells.csv"), index=False)
-    lines = ["\\begin{tabular}{lllccccc}\\toprule",
-             "Noising & Model & Feature & Layer & Noise & $t$ & Test Acc & Test AUROC\\\\\\midrule"]
-    for r in heat_tab.itertuples():
-        lines.append(f"{r.noising} & {r.model} & {r.feature} & {r.layer} & {r.noise_pct}\\% & {r.timestep} & "
-                     f"{fmt(r.test_accuracy, r.test_accuracy_std, r.best_in_noising)} & "
-                     f"{fmt(r.test_auroc, r.test_auroc_std, r.best_in_noising)}\\\\")
-    lines.append("\\bottomrule\\end{tabular}")
-    open(os.path.join(out_dir, "tables", "T2_heatmap_best_cells.tex"), "w").write("\n".join(lines))
+        fig_median_bars(df, datasets, feature, noising, lm, figs)
+        fig_matched_probes(df, datasets, feature, noising, lm, figs)
+        fig_noise_layer_profiles(df, datasets, feature, noising, lm, figs)
+        fig_forward_vs_inverse(df, datasets, feature, lm, figs)
+        fig_layerwise(df, datasets, feature, noising, lm, figs)
+    if sur.empty:
+        print("No relative-surprise files for IntPhys 2; skipping the surprise figure.")
+    else:
+        fig_layerwise_surprise(sur, feature, noising, figs)
+    figs.write_captions()
 
     # warn about mismatched splits, which make cross-file comparisons unfair
-    sizes = df.groupby(["model", "noising"])[["num_train", "num_test"]].first()
-    if sizes.nunique().max() > 1:
+    sizes = df.groupby(["benchmark", "model_key", "noising"], dropna=False)[["num_train", "num_test"]].first()
+    if sizes.groupby("benchmark").nunique().max().max() > 1:
         print("WARNING: train/test sizes differ across files:\n", sizes)
-
-    return {"best_probes": best_tab, "heatmap_best": heat_tab, "layer_avg": layer_avg, "summary": summary,
-            "category": category, "surprise": surprise_res}
+    print(f"Tables in {table_dir}; figures and {captions_file} in {plot_dir}.")
+    return {"probes": df, "surprise": sur, "categories": t1}
 
 
 def main():
@@ -800,23 +669,33 @@ def main():
 
     args = {
         "root_dir": root_dir,
-        "dataset": "physion_pp", # can be phys2 or physion_pp
-        "cog_fw": "probe_metrics_CogVideoX-2b_fw_noised.csv",
-        "cog_inv": "probe_metrics_CogVideoX-2b_inv_noised.csv",
-        "repa_fw": "probe_metrics_Video-repa-2b_fw_noised.csv",
-        "repa_inv": "probe_metrics_Video-repa-2b_inv_noised.csv",
-        # relative surprise, inverse noising: only for IntPhys2 (phys2); None to skip
-        "surprise_cog_inv": "relative_surprise_CogVideoX-2b_inv_noised.csv",
-        "surprise_repa_inv": "relative_surprise_Video-repa-2b_inv_noised.csv",
-        "surprise_scenes_cog_inv": "relative_surprise_scenes_CogVideoX-2b_inv_noised.csv",
-        "surprise_scenes_repa_inv": "relative_surprise_scenes_Video-repa-2b_inv_noised.csv",
-        "out_dir": "plots",                 # results -> <root_dir>/plots/<dataset>/
-        "heatmap_metric": "test_auroc",     # "test_auroc" or "test_accuracy"
-        "select_metric": "test_auroc",
-        'line_plot_metrics': ['test_auroc']
+        "datasets": ["phys2", "physion_pp"],
+        # probe-metrics CSVs, relative to <root_dir>/<benchmark>/
+        "cog_fw": "DiTs/probe_metrics_CogVideoX-2b_fw_noised.csv",
+        "cog_inv": "DiTs/probe_metrics_CogVideoX-2b_inv_noised.csv",
+        "repa_fw": "DiTs/probe_metrics_Video-repa-2b_fw_noised.csv",
+        "repa_inv": "DiTs/probe_metrics_Video-repa-2b_inv_noised.csv",
+        "videomae": "probe_metrics_VideoMAEv2.csv",
+        "vjepa": "probe_metrics_VJEPA1.csv",
+
+        # relative surprise (IntPhys 2 only), relative to <root_dir>/phys2/; None to skip a model
+        "surprise_cog_inv": "DiTs/relative_surprise_CogVideoX-2b_inv_noised.csv",
+        "surprise_repa_inv": "DiTs/relative_surprise_Video-repa-2b_inv_noised.csv",
+        "surprise_videomae": "relative_surprise_VideoMAEv2.csv",
+        "surprise_vjepa": "relative_surprise_VJEPA1.csv",
+
+        "plot_out_dir": "plots",                 # figures + captions.txt -> <root_dir>/plots
+        "table_out_dir": "tables",               # tables (.csv, .tex) -> <root_dir>/tables
+        "captions_file": "captions.txt",
+        "heatmap_metric": "test_auroc",          # "test_auroc" or "test_accuracy"
+        "select_metric": "test_auroc",           # picks the best probe; also the metric of table 1
+        "line_plot_metrics": ["test_auroc"],     # bar, matched-probe and layer-wise figures
+        # probe set of every figure and table 1: feature (temporal / collapsed) and DiT noising
+        # (forward_noised / inverse_noised)
+        "all_plots_feature_type": ["temporal", "inverse_noised"],
+        "probe_aggregation": ["median", "max"],
     }
-    res = make_probe_report(**args)
-    #print(res["best_probes"].to_string(index=False))
+    make_probe_report(**args)
 
 
 if __name__ == "__main__":
