@@ -1,14 +1,15 @@
 # Settings of every script (read through config.py).
 #
-#   selected_model   the model cache_data.py and probe.py run.
+#   selected_model   the models cache_data.py and probe.py run.
 #   common sections  preprocess_physion, cache_data, probe: shared by all models.
 #   model sections   DiT, videomae, vjepa1: each model's own sections, plus, under
 #                    a common section's name, the values that differ for it. These
 #                    are deep-merged over the common section (model values win).
 
-# DiT (CogVideoX-2b / VideoREPA-2b), videomae (VideoMAEv2), or vjepa1 (V-JEPA);
-# a list runs them in turn, e.g. [videomae, vjepa1].
-selected_model: videomae
+# Any of: CogVideoX-2b, Video-repa-2b (DiT models; DiT selects both), videomae
+# (VideoMAEv2), vjepa1 (V-JEPA). A list runs them in turn, e.g. [videomae, CogVideoX-2b].
+# The DiT models run with every mode of noise_modes (probe.data / DiT.cache_data).
+selected_model: [videomae, vjepa1, CogVideoX-2b, Video-repa-2b]
 
 
 # ============================================================================
@@ -53,28 +54,38 @@ cache_data:
 probe:
   data:
     # One dataset or a list, probed in turn.
-    dataset: ['physion_pp', 'phys2']
-    # Each model sets physion_root / phys2_root (the cache root of that dataset,
-    # searched for the model's cache folder).
-    intphy2_metadata_path: null # phys2 only: one shared metadata.csv (raw IntPhys2 or cache format) instead of the cache's Main/metadata.csv
-    result_output_root: /courses/CS7170.202710/students/de.t/items/probe_results/
+    dataset: ['physion_pp']
+    # Each dataset's root holds the caches of every model, e.g. DiTs/<model>_<mode>,
+    # VideoMAEv2, VJEPA1. Each run searches its root for its cache folder by name
+    # (VideoMAEv2, VJEPA1, or <model>_<mode> for the DiTs) at any depth; the name
+    # must be unique under the root.
+    physion_root: /scratch/de.t/7170/cached_data/physion_pp/ # physion_pp only: root of the caches for physion_pp dataset
+    phys2_root: /scratch/de.t/7170/cached_data/phys2/ # phys2 only: root of the caches for phys2 dataset
+    intphy2_metadata_path: null
+    # ---- DiT only (ignored by videomae / vjepa1): with the DiT models of selected_model,
+    # the <model>_<mode> caches to probe.
+    noise_modes: ['inv_noised', 'fw_noised'] # from ['inv_noised', 'fw_noised']
+    # fw_noised caches written per seed (<model>_fw_noised/<seed>/<split>, a gaussian_seed list in cache_data):
+    # the seed folder to probe; null works only when there is a single seed folder. Results files get a _seed<seed> suffix.
+    fw_seed: null
+    result_output_root: /home/de.t/7170_code/probe_results/
     cv_folds: 4 # number of cross-validation folds to be used only with phys2 dataset
-    cv_seed: 42 # seed for the phys2 cross-validation folds and early-stopping validation split (unused for physion_pp)
+    cv_seed: 42 # seed for the phys2 cross-validation folds and the validation split (both datasets)
   train:
+    # ---- early stopping (patience: null trains every probe for all epochs, no validation set)
     epochs: 200
     batch_size: 16
     num_workers: 2
-    overwrite: False
+    overwrite: True
     optimizer: Adam
     learning_rate: 0.0001
     standardize: True
-    # ---- early stopping (patience: null trains every probe for all epochs, no validation set)
-    # phys2 holds out val_fraction (default 0.2) of each fold's training scenes as the validation split.
+    val_fraction: 0.2 # share of the training scenes held out where a validation split is used
     tolerance: 0.001 # minimum absolute change of metric that counts as an improvement
     patience: 20 # epochs without improvement before training stops
-    metric: 'auroc' # loss|accuracy|precision|recall|f1|auroc (lower is better only for loss); scored on the validation split for phys2, on the test set for physion_pp (trained on all of readout_data)
+    metric: 'auroc' # loss|accuracy|precision|recall|f1|auroc (lower is better only for loss); scored on the validation split
     select_best: True # True: report the best epoch's probe; False: the probe of the epoch training stopped at
-  metrics: ['accuracy', 'f1', 'auroc']
+  metrics: ['accuracy', 'auroc']
 
 
 # ============================================================================
@@ -180,8 +191,8 @@ DiT:
 
   # Merged over the common cache_data section.
   cache_data:
-    mode: ['inv_noised', 'fw_noised'] # can take values 'inv_noised' or 'fw_noised'
-    model: ['CogVideoX-2b', 'Video-repa-2b'] # can take values 'Video-repa-2b' or 'CogVideoX-2b'
+    # Cached for each DiT model of selected_model.
+    noise_modes: ['inv_noised', 'fw_noised'] # can take values 'inv_noised' or 'fw_noised'
     dataset : 'physion_pp' # can take values 'physion_pp' or 'phys2'
 
     data_root: /courses/CS7170.202710/students/de.t/data/processed_physion_pp/processed_physion_pp_splits/part1
@@ -219,20 +230,6 @@ DiT:
       activation_pooling: [mean, spatial_mean]
       spatial_pooling_stride : 4
 
-  # Merged over the common probe section.
-  probe:
-    data:
-      dataset: 'physion_pp'
-      mode: ['inv_noised', 'fw_noised']
-      model: ['CogVideoX-2b', 'Video-repa-2b'] #should be only from the list ['CogVideoX-2b', 'Video-repa-2b']
-      # Cache roots, searched for each <model>_<mode> folder.
-      physion_root: /courses/CS7170.202710/students/de.t/code/cached_data/physion_pp/
-      phys2_root: /path/to/cache/phys2/
-      intphy2_metadata_path: /path/to/cache/phys2/metadata.csv # phys2 only: one metadata.csv (raw IntPhys2 or cache format) for all models and modes, instead of each <model>_<mode>/Main/metadata.csv; null to use those
-      # fw_noised caches written per seed (<model>_fw_noised/<seed>/<split>, a gaussian_seed list in cache_data):
-      # the seed folder to probe; null works only when there is a single seed folder. Results files get a _seed<seed> suffix.
-      fw_seed: null
-
   # seed_probe_DiT.py (standalone: not merged with the common probe section).
   seed_probe:
     data:
@@ -240,12 +237,12 @@ DiT:
       # Holds one <model>_fw_noised/<seed> cache per noise seed (cache_data.py
       # with a list of gaussian_seed). Set to cache_data.output_root or directly
       # to one model's <model>_fw_noised folder.
-      train_root: /path/to/cache/phys2
+      train_root: /scratch/de.t/7170/cached_data/phys2/DiTs/fw_noised_seeds/
       # Seeds to probe; null uses every numeric seed folder under that model's
       # cache.
       seeds: null
-      intphy2_metadata_path: /path/to/cache/phys2/metadata.csv
-      result_output_root: /path/to/probe_results/fw_noised_seeds
+      intphy2_metadata_path: /scratch/de.t/7170/cached_data/phys2/DiTs/metadata.csv
+      result_output_root: /home/de.t/7170_code/probe_results/fw_noised_seeds/
       cv_folds: 4 # scene-grouped cross-validation folds, shared by every seed
       cv_seed: 42 # seed for the cross-validation folds and the early-stopping validation split
     train:
@@ -257,10 +254,10 @@ DiT:
       learning_rate: 0.0001
       standardize: True
       # ---- early stopping (patience: null trains every probe for all epochs, no validation set)
-      # Holds out val_fraction (default 0.2) of each fold's training scenes (of the train seed) as the validation split.
-      tolerance: 0.001
-      patience: 20
-      metric: 'auroc' # loss|accuracy|precision|recall|f1|auroc (lower is better only for loss);
+      val_fraction: 0.2 # share of each fold's training scenes (of the train seed) held out as the validation split
+      tolerance: 0.001 # minimum absolute change of metric that counts as an improvement
+      patience: 20 # epochs without improvement before training stops
+      metric: 'auroc' # loss|accuracy|precision|recall|f1|auroc (lower is better only for loss); scored on the validation split
       select_best: True # True: report the best epoch's probe; False: the probe of the epoch training stopped at
     metrics: ['accuracy', 'auroc']
 
@@ -317,14 +314,6 @@ videomae:
     # spatial_mean chunks (CogVideoX latent frames 1-12 in 4s).
     spatial_pooling_stride: 8
 
-  # Merged over the common probe section.
-  probe:
-    data:
-      # Searched for the VideoMAEv2 cache folder (the root itself, a direct
-      # subfolder, or a unique folder at any depth).
-      physion_root: /scratch/de.t/7170/cached_data/physion_pp/videoMAE2/VideoMAEv2/
-      phys2_root: /scratch/de.t/7170/cached_data/phys2/VideoMAEv2/
-
 
 # ============================================================================
 # vjepa1: V-JEPA (v1)
@@ -377,13 +366,3 @@ vjepa1:
     # mean: (1024,) over all 1568 tokens (ViT-L). spatial_mean: (2, 1024), the
     # 8 temporal tokens in 2 halves (stride 4).
     spatial_pooling_stride: 4
-
-  # Merged over the common probe section.
-  probe:
-    data:
-      # Searched for the VJEPA1 cache folder (the root itself, a direct
-      # subfolder, or a unique folder at any depth).
-      physion_root: /scratch/de.t/7170/cached_data/physion_pp/VJEPA1/
-      phys2_root: /scratch/de.t/7170/cached_data/phys2/VJEPA1/
-    train:
-      num_workers: 1

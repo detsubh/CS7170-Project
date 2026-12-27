@@ -3,12 +3,14 @@
 """
 Train linear probes that predict possible (1) vs. impossible (0) videos from
 the pooled activations cached by cache_data.py (format in data.py), for the
-model(s) selected in args.yaml (selected_model: DiT, videomae, vjepa1, or a
-list, probed in turn). Settings: the probe section of args.yaml, deep-merged
-with the selected model's own probe section (config.py).
+model(s) selected in args.yaml (selected_model: DiT, CogVideoX-2b,
+Video-repa-2b, videomae, vjepa1, or a list, probed in turn). Settings: the
+probe section of args.yaml, deep-merged with the selected model's own probe
+section, if any (config.py).
 
 Caches probed per model:
-    DiT       every (model, mode) pair of DiT.probe.data.model x mode, from
+    DiT       every (model, mode) pair of the DiT models of selected_model
+              (DiT itself: all of them) x probe.data.noise_modes, from
               its <model>_<mode> cache; one probe per (noise level, layer,
               pooling). spatial_mean (3, 1920) is flattened to (5760,).
               fw_noised caches built with a gaussian_seed list hold one cache
@@ -22,10 +24,11 @@ Caches probed per model:
 With standardize (default True), features use the train set's mean and std.
 
 Datasets: probe.data.dataset is one dataset or a list; each is probed in
-turn, with the settings below. The cache folder is searched under the
-dataset's root (the root itself, a direct subfolder, or a unique folder at
-any depth); train_root / test_root, if set, serve a dataset without its own
-root. A failing (model, dataset, cache) run is logged, the others still run,
+turn, with the settings below. A dataset's root may hold the caches of every
+model (e.g. DiTs/<model>_<mode>, VideoMAEv2, VJEPA1): each run's cache folder
+is searched under it by name (the root itself, a direct subfolder, or a
+unique folder at any depth); train_root / test_root, if set, serve a
+dataset without its own root. A failing (model, dataset, cache) run is logged, the others still run,
 and the script exits with an error listing the failures.
     phys2       phys2_root: <cache>/Main, cv_folds-fold (default 4)
                 cross-validation grouped by scene (data.kfold_by_scene,
@@ -38,11 +41,13 @@ and the script exits with an error listing the failures.
 Early stopping (patience, metric, tolerance, select_best, val_fraction):
 with patience set, each epoch scores metric on a monitored set, and training
 stops after patience epochs without improvement (> tolerance) or after
-epochs; select_best restores the best epoch's weights.
-    phys2       a validation set of val_fraction of each fold's training
-                scenes (val_<name>).
-    physion_pp  the test set itself (test_<name>), so its reported metrics
-                are optimistic.
+epochs; select_best restores the best epoch's weights. The monitored set
+is a validation set (val_<name>) of val_fraction of the training scenes,
+per condition, chosen with cv_seed (data.split_by_scene), and is not
+trained on:
+    phys2       each fold's training scenes.
+    physion_pp  readout_data's scenes (scenario_subfolder); test_data is
+                only scored.
 With patience null, probes train for epochs epochs with no validation set.
 
 Metrics (probe.metrics: accuracy, precision, recall, f1, auroc; the first
@@ -89,7 +94,14 @@ import torch.nn.functional as F
 from torch import nn
 from torch.utils.data import DataLoader, Dataset
 
-from config import ARGS_PATH, section as config_section, selected_models
+from config import (
+    ARGS_PATH,
+    COGVIDEOX_2B,
+    noise_modes,
+    resolve_dit_model,
+    section as config_section,
+    selected_runs,
+)
 
 from data import (  # noqa: E402
     CONFIG_FILE,
@@ -154,9 +166,8 @@ DEFAULT_CV_SEED = 0
 DEFAULT_VAL_FRACTION = 0.2
 
 # The set early stopping scores its metric on, per dataset: a validation
-# split of each fold's training set (phys2), or the dedicated test set
-# (physion_pp), whose probes then train on the whole readout_data.
-MONITORED_SPLIT = {PHYS2: "val", PHYSION_PP: "test"}
+# split of each fold's training set (phys2) or of readout_data (physion_pp).
+MONITORED_SPLIT = {PHYS2: "val", PHYSION_PP: "val"}
 
 # Results file of one (model, mode) combination: <prefix>_<model>_<mode>.csv.
 RESULTS_PREFIX = "probe_metrics"
@@ -339,6 +350,7 @@ def load_probe_config(
     section: str = "probe",
     overrides: Optional[Mapping[str, Any]] = None,
     family: str = DIT,
+    dit_models: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     """
     A probe section of args.yaml for one model family (the common probe
@@ -348,10 +360,11 @@ def load_probe_config(
     the list of datasets to probe (data.dataset, one or a list); dataset_config
     gives one dataset's settings, and every dataset's are validated here so
     config errors show up before any probe trains. models and modes list
-    the caches: for DiT, data.model and data.mode (canonical, deduplicated);
-    for an encoder, its MODEL_NAME with mode None. run_config picks one
-    combination. overrides replace data keys before validation (e.g. a fixed
-    dataset and mode).
+    the caches: for DiT, dit_models (the DiT models of selected_model; else
+    data.model, else the default model) and data.noise_modes (or the older
+    data.mode), canonical and deduplicated; for an encoder, its MODEL_NAME
+    with mode None. run_config picks one combination. overrides replace
+    data keys before validation (e.g. a fixed dataset and noise mode).
     """
     settings = config_section(section, family, path)
 
@@ -376,30 +389,38 @@ def load_probe_config(
             f"got {unknown_datasets or config['datasets']!r}."
         )
 
+    modes = noise_modes(config)
+    data_models = config.pop("model", None)
+
     if family == DIT:
-        # Imported here: the DiT utils need diffusers, which encoders don't.
-        from models.DiTs.utils import DEFAULT_MODEL, resolve_model
+        if dit_models:
+            if data_models is not None:
+                LOGGER.warning(
+                    "Ignoring %s.data.model %r: selected_model chooses the DiT models (%s).",
+                    section,
+                    data_models,
+                    list(dit_models),
+                )
+
+            data_models = dit_models
 
         config["models"] = as_list(
-            [resolve_model(model) for model in as_list(config.pop("model", None) or DEFAULT_MODEL)]
+            [resolve_dit_model(model) for model in as_list(data_models or COGVIDEOX_2B)]
         )
-        config["modes"] = as_list(
-            [str(mode).strip().lower() for mode in as_list(config.pop("mode", None))]
-        )
+        config["modes"] = as_list([str(mode).strip().lower() for mode in as_list(modes)])
         unknown_modes = [mode for mode in config["modes"] if mode not in MODE_NOISING]
 
-        if unknown_modes or not config["modes"]:
+        if unknown_modes or modes is None:
             raise ValueError(
-                f"{section}.data.mode must list values of {list(MODE_NOISING)}, got "
-                f"{unknown_modes or config['modes']!r}."
+                f"{section}.data.noise_modes must list values of {list(MODE_NOISING)}, "
+                f"got {modes!r}."
             )
 
         if config.get(FW_SEED_KEY) is not None:
             config[FW_SEED_KEY] = int(config[FW_SEED_KEY])
     else:
-        # Clean-video encoder: one cache, no noising mode.
-        config.pop("model", None)
-        config.pop("mode", None)
+        # Clean-video encoder: one cache, no noising mode (model and
+        # noise_modes, popped above, are DiT-only).
         config["models"] = [encoder_model_name(family)]
         config["modes"] = [None]
 
@@ -467,7 +488,7 @@ def load_early_stopping(config: Dict[str, Any]):
     Validate the early-stopping keys of probe.train in place. early_stopping
     is True when patience is set. metric names loss or a key of METRICS; it
     is scored on the dataset's monitored set (MONITORED_SPLIT: val for
-    phys2, test for physion_pp) and becomes <split>_<name>. A val_ or test_
+    both datasets) and becomes <split>_<name>. A val_ or test_
     prefix in args.yaml must match that set.
     """
     config["early_stopping"] = config.get("patience") is not None
@@ -640,7 +661,7 @@ def find_cache_root(
         subfolders = sorted(path.name for path in root.iterdir() if path.is_dir())
         raise FileNotFoundError(
             f"No {name} cache folder under {root}. Its subfolders: "
-            f"{subfolders or 'none'}. Check probe.data.model, mode, and "
+            f"{subfolders or 'none'}. Check selected_model, probe.data.noise_modes, and "
             f"{ROOT_KEYS.get(config.get('dataset'), 'the cache root')}."
         )
 
@@ -829,16 +850,21 @@ def load_splits(
     return df, folds, cache_config
 
 
+def uses_validation(config: Dict[str, Any]) -> bool:
+    """Whether each fold's training videos give up a validation set for early stopping."""
+    return config["early_stopping"] and MONITORED_SPLIT[config["dataset"]] == "val"
+
+
 def with_validation(
     df: pd.DataFrame, train_index: np.ndarray, config: Dict[str, Any]
 ) -> Tuple[np.ndarray, np.ndarray]:
     """
     (train, val) indices into df: when early stopping scores a validation
-    set (phys2), val_fraction of the train_index videos' scenes, per
-    condition, chosen with cv_seed (data.split_by_scene); otherwise all of
-    train_index and no validation (physion_pp stops on its test set).
+    set, val_fraction of the train_index videos' scenes, per condition,
+    chosen with cv_seed (data.split_by_scene); otherwise all of train_index
+    and no validation.
     """
-    if not config["early_stopping"] or MONITORED_SPLIT[config["dataset"]] != "val":
+    if not uses_validation(config):
         return train_index, np.array([], dtype=int)
 
     train_df, val_df = split_by_scene(
@@ -981,12 +1007,13 @@ def append_rows(path: Path, rows: Sequence[Mapping[Any, Any]]):
 def run_columns(config: Dict[str, Any], num_folds: int) -> Dict[str, Any]:
     """
     Settings recorded in every results row, which a resumed run
-    must share: num_folds, cv_seed (phys2 folds and validation split), and
-    the early-stopping settings (val_fraction only with a validation set).
+    must share: num_folds, cv_seed (phys2 folds, and the validation split),
+    and the early-stopping settings (val_fraction only with a validation set).
     """
     columns: Dict[str, Any] = {"num_folds": num_folds}
+    has_val = uses_validation(config)
 
-    if config["dataset"] == PHYS2:
+    if config["dataset"] == PHYS2 or has_val:
         columns["cv_seed"] = config["cv_seed"]
 
     if config["early_stopping"]:
@@ -997,7 +1024,7 @@ def run_columns(config: Dict[str, Any], num_folds: int) -> Dict[str, Any]:
             select_best=config["select_best"],
         )
 
-        if MONITORED_SPLIT[config["dataset"]] == "val":
+        if has_val:
             columns["val_fraction"] = config["val_fraction"]
 
     return columns
@@ -1409,13 +1436,13 @@ def evaluate_fold(
 ) -> Tuple[Dict[str, float], torch.Tensor]:
     """
     Train a probe on the train_index videos of (videos, dim) features x,
-    early-stopped (if early_stopping) on the val_index videos (phys2) or the
-    test_index videos (physion_pp). Returns (metrics, test logits): metrics
-    are num_train, (num_val,) num_test, epochs_trained, (best_epoch,)
-    train_<metric>, (val_<metric>,) test_<metric>, and
-    test_<metric>_<condition> for every condition in condition_names; the
-    test logits (test videos, NUM_CLASSES) are the final probe's (its best
-    epoch with select_best).
+    early-stopped (if early_stopping) on the val_index videos, or on the
+    test_index videos for a dataset whose MONITORED_SPLIT is test. Returns
+    (metrics, test logits): metrics are num_train, (num_val,) num_test,
+    epochs_trained, (best_epoch,) train_<metric>, (val_<metric>,)
+    test_<metric>, and test_<metric>_<condition> for every condition in
+    condition_names; the test logits (test videos, NUM_CLASSES) are the
+    final probe's (its best epoch with select_best).
     """
     def subset(index: np.ndarray) -> Tuple[torch.Tensor, torch.Tensor]:
         index_t = torch.tensor(index, dtype=torch.long)
@@ -1498,7 +1525,6 @@ def train(config: Dict[str, Any]):
     condition_names = sorted(set(conditions))
     names = metric_names(config)
     cv_columns = run_columns(config, num_folds)
-
     name = cache_folder_name(config)
 
     if num_folds == 1:
@@ -1606,9 +1632,12 @@ def train(config: Dict[str, Any]):
 
 
 def main():
-    families = selected_models(CONFIG_PATH)
+    selected = selected_runs(CONFIG_PATH)
     # Built (and so validated) before any probe trains.
-    configs = {family: load_probe_config(family=family) for family in families}
+    configs = {
+        family: load_probe_config(family=family, dit_models=dit_models)
+        for family, dit_models in selected.items()
+    }
     runs = [
         (family, dataset, model, mode)
         for family, config in configs.items()

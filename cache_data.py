@@ -2,10 +2,10 @@
 
 """
 Cache pooled activations of videos for linear probing, for the model(s)
-selected in args.yaml (selected_model: DiT, videomae, vjepa1, or a list,
-cached in turn); read back by probe.py (cache layout in data.py). Settings:
-the cache_data section of args.yaml, deep-merged with the selected model's
-own cache_data section (config.py).
+selected in args.yaml (selected_model: DiT, CogVideoX-2b, Video-repa-2b,
+videomae, vjepa1, or a list, cached in turn); read back by probe.py (cache
+layout in data.py). Settings: the cache_data section of args.yaml,
+deep-merged with the selected model's own cache_data section (config.py).
 
 Every model shares the dataset handling below, the resume logic (videos
 whose .pt exists are skipped; files are written under a temporary name),
@@ -15,7 +15,8 @@ GPU with every activation_pooling:
     spatial_mean  -> (chunks, dim): each chunk of spatial_pooling_stride
                      temporal tokens averaged over its tokens and space.
 
-DiT (CogVideoX-2b, VideoREPA-2b; DiT.cache_data.model x DiT.cache_data.mode)
+DiT (CogVideoX-2b, VideoREPA-2b; the DiT models of selected_model x
+DiT.cache_data.noise_modes)
     The videos' clean VAE latents are noised, and each noised latent goes
     once through the Transformer. spatial_mean drops the first of the 13
     latent frames: (3, 1920) for stride 4.
@@ -81,7 +82,7 @@ import torch.multiprocessing as mp
 from torch.utils.data import DataLoader, Dataset
 from tqdm.auto import tqdm
 
-from config import ARGS_PATH, selected_models, section
+from config import ARGS_PATH, COGVIDEOX_2B, noise_modes, selected_runs, section
 from data import (
     ACTIVATION_POOLINGS,
     CONFIG_FILE,
@@ -126,8 +127,7 @@ dit_utils = LazyModule("models.DiTs.utils")
 dit_video = LazyModule("models.DiTs.video_processing")
 diffusers_torch_utils = LazyModule("diffusers.utils.torch_utils")
 
-# DiT model names (models.DiTs.utils), without importing the DiT stack.
-COGVIDEOX_2B = "CogVideoX-2b"
+# DiT model names come from config.py, without importing the DiT stack.
 DEFAULT_DIT_MODEL = COGVIDEOX_2B
 
 DIT = "DiT"
@@ -1556,7 +1556,7 @@ def merge_config(config_all: Dict[str, Any], mode: str, model: str) -> Dict[str,
     shared = {
         key: value
         for key, value in config_all.items()
-        if key not in MODES and key not in ("mode", "model")
+        if key not in MODES and key not in ("mode", "noise_modes", "model")
     }
     config = {**shared, **(config_all.get(mode) or {})}
     config["model"] = dit_utils.resolve_model(model or DEFAULT_DIT_MODEL)
@@ -1566,19 +1566,29 @@ def merge_config(config_all: Dict[str, Any], mode: str, model: str) -> Dict[str,
     return config
 
 
-def run_dit():
-    """Cache every (DiT model, mode) combination of DiT.cache_data."""
+def run_dit(models: List[str]):
+    """
+    Cache every (DiT model, noise mode) combination: models from
+    selected_model, noise modes from DiT.cache_data.noise_modes (or the
+    older mode key).
+    """
     config_all = section("cache_data", DIT)
 
-    modes = as_list(config_all["mode"])
-    models = [
-        dit_utils.resolve_model(model)
-        for model in as_list(config_all.get("model") or DEFAULT_DIT_MODEL)
-    ]
+    if config_all.get("model") is not None:
+        LOGGER.warning(
+            "Ignoring cache_data.model %r: selected_model chooses the DiT models (%s).",
+            config_all["model"],
+            models,
+        )
+
+    modes = as_list(noise_modes(config_all))
     unknown = [mode for mode in modes if mode not in MODES]
 
-    if unknown:
-        raise ValueError(f"mode must be from {list(MODES)}, got {unknown!r}.")
+    if unknown or modes == [None]:
+        raise ValueError(
+            f"DiT.cache_data.noise_modes must list values of {list(MODES)}, got "
+            f"{unknown or None!r}."
+        )
 
     # Every combination is built (and so validated) before any model loads.
     combinations = [
@@ -1855,7 +1865,8 @@ def run_encoder(family: str):
 
 
 def main():
-    families = selected_models()
+    runs = selected_runs()
+    families = list(runs)
     failed = []
 
     LOGGER.info("Caching with %s.", families)
@@ -1863,7 +1874,7 @@ def main():
     for family in families:
         try:
             if family == DIT:
-                run_dit()
+                run_dit(runs[DIT])
             else:
                 run_encoder(family)
         except Exception:

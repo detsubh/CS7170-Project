@@ -13,7 +13,7 @@ from typing import Any, Dict, Optional, Sequence, Tuple
 import torch
 import yaml
 
-from config import ARGS_PATH, section
+from config import ARGS_PATH, COGVIDEOX_2B, DIT_MODELS, VIDEO_REPA_2B, section
 from diffusers import (
     CogVideoXDDIMScheduler,
     CogVideoXPipeline,
@@ -34,11 +34,10 @@ DEFAULT_CONFIG_PATH = ARGS_PATH
 FAMILY = "DiT"
 INFERENCE_SECTION = "inference"
 
-# Models load_config_pipeline can load. VideoREPA-2b is CogVideoX-2b with a
-# fine-tuned transformer (https://huggingface.co/aHapBean/VideoREPA).
-COGVIDEOX_2B = "CogVideoX-2b"
-VIDEO_REPA_2B = "Video-repa-2b"
-MODELS = (COGVIDEOX_2B, VIDEO_REPA_2B)
+# Models load_config_pipeline can load (named in config.py, so scripts can
+# select them without importing diffusers). VideoREPA-2b is CogVideoX-2b with
+# a fine-tuned transformer (https://huggingface.co/aHapBean/VideoREPA).
+MODELS = DIT_MODELS
 DEFAULT_MODEL = COGVIDEOX_2B
 
 # Class name stored in the config.json of VideoREPA transformer checkpoints.

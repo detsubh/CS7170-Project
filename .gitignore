@@ -20,5 +20,5 @@ htmlcov/
 test.py
 
 /notes/
-plots.py
 .claude/
+plots.py

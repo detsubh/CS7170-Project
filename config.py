@@ -5,8 +5,12 @@ The project's single settings file, args.yaml (codebase root), and how a
 script reads its section from it.
 
 args.yaml has three parts:
-    selected_model   the model family cache_data.py and probe.py run: one of
-                     MODEL_FAMILIES, or a list of them (run in turn).
+    selected_model   the models cache_data.py and probe.py run: one name or
+                     a list (run in turn), each a family of MODEL_FAMILIES
+                     (DiT, videomae, vjepa1) or a DiT model of DIT_MODELS
+                     (CogVideoX-2b, Video-repa-2b), any case. A DiT model
+                     selects the DiT family with that model; DiT itself
+                     selects every DiT model.
     common sections  COMMON_SECTIONS (preprocess_physion, cache_data, probe):
                      the settings every model shares.
     model sections   one per family (DiT, videomae, vjepa1). Each holds the
@@ -29,8 +33,20 @@ import yaml
 ARGS_PATH = Path(__file__).resolve().with_name("args.yaml")
 
 SELECTED_MODEL_KEY = "selected_model"
-MODEL_FAMILIES = ("DiT", "videomae", "vjepa1")
+DIT_FAMILY = "DiT"
+MODEL_FAMILIES = (DIT_FAMILY, "videomae", "vjepa1")
 COMMON_SECTIONS = ("preprocess_physion", "cache_data", "probe")
+
+# The DiT models (models.DiTs.utils loads them). VideoREPA-2b is CogVideoX-2b
+# with a fine-tuned transformer.
+COGVIDEOX_2B = "CogVideoX-2b"
+VIDEO_REPA_2B = "Video-repa-2b"
+DIT_MODELS = (COGVIDEOX_2B, VIDEO_REPA_2B)
+
+# Key of the DiT noise modes (probe.data, DiT.cache_data); mode is the older
+# name, still read when noise_modes is absent.
+NOISE_MODES_KEY = "noise_modes"
+LEGACY_MODE_KEY = "mode"
 
 
 def load_args(path: Union[str, Path] = ARGS_PATH) -> Dict[str, Any]:
@@ -53,22 +69,79 @@ def resolve_family(name: Any) -> str:
         if str(name).strip().lower() == family.lower():
             return family
 
-    raise ValueError(f"{SELECTED_MODEL_KEY} must name one of {MODEL_FAMILIES}, got {name!r}.")
+    raise ValueError(f"{name!r} is not a model family; choose from {MODEL_FAMILIES}.")
+
+
+def resolve_dit_model(name: Any) -> str:
+    """The DIT_MODELS entry matching name, case-insensitively."""
+    for model in DIT_MODELS:
+        if str(name).strip().lower() == model.lower():
+            return model
+
+    raise ValueError(f"DiT model must be one of {DIT_MODELS}, got {name!r}.")
+
+
+def selected_runs(
+    path: Union[str, Path] = ARGS_PATH, args: Optional[Dict[str, Any]] = None
+) -> Dict[str, List[str]]:
+    """
+    {family: its DiT models ([] for an encoder)} of selected_model, families
+    in the order first named. Each entry is a family or a DiT model; DiT
+    itself selects every DIT_MODELS entry. Duplicates are dropped.
+    """
+    args = load_args(path) if args is None else args
+    value = args.get(SELECTED_MODEL_KEY)
+    choices = [*MODEL_FAMILIES, *DIT_MODELS]
+
+    if not value:
+        raise ValueError(f"Set {SELECTED_MODEL_KEY} in {path} to one of {choices} or a list.")
+
+    runs: Dict[str, List[str]] = {}
+
+    for name in value if isinstance(value, (list, tuple)) else [value]:
+        try:
+            family, models = resolve_family(name), None
+        except ValueError:
+            try:
+                family, models = DIT_FAMILY, [resolve_dit_model(name)]
+            except ValueError:
+                raise ValueError(
+                    f"{SELECTED_MODEL_KEY} entries must be one of {choices} (any case), "
+                    f"got {name!r}."
+                ) from None
+
+        if family == DIT_FAMILY and models is None:
+            models = list(DIT_MODELS)
+
+        selected = runs.setdefault(family, [])
+        selected.extend(model for model in models or [] if model not in selected)
+
+    return runs
 
 
 def selected_models(
     path: Union[str, Path] = ARGS_PATH, args: Optional[Dict[str, Any]] = None
 ) -> List[str]:
     """The families selected_model names, deduplicated, in the given order."""
-    args = load_args(path) if args is None else args
-    value = args.get(SELECTED_MODEL_KEY)
+    return list(selected_runs(path, args))
 
-    if not value:
-        raise ValueError(f"Set {SELECTED_MODEL_KEY} in {path} to one of {MODEL_FAMILIES}.")
 
-    values = value if isinstance(value, (list, tuple)) else [value]
+def selected_dit_models(
+    path: Union[str, Path] = ARGS_PATH, args: Optional[Dict[str, Any]] = None
+) -> List[str]:
+    """The DiT models selected_model names, in order ([] without DiT)."""
+    return selected_runs(path, args).get(DIT_FAMILY, [])
 
-    return list(dict.fromkeys(resolve_family(name) for name in values))
+
+def noise_modes(settings: Dict[str, Any]) -> Any:
+    """
+    Pop the DiT noise modes from a settings mapping: noise_modes, else the
+    older mode key (both removed). None when neither is set.
+    """
+    modes = settings.pop(NOISE_MODES_KEY, None)
+    legacy = settings.pop(LEGACY_MODE_KEY, None)
+
+    return legacy if modes is None else modes
 
 
 def deep_merge(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any]:

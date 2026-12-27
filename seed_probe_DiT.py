@@ -87,7 +87,7 @@ SECTION = "seed_probe"
 MODE = "fw_noised"
 NOISING = "forward"
 # Fixed for this script; seed_probe.data may not change them.
-FIXED_SETTINGS = {"dataset": PHYS2, "mode": MODE}
+FIXED_SETTINGS = {"dataset": PHYS2, "noise_modes": MODE}
 
 SEED_DIR_PATTERN = re.compile(r"^(\d+)$")
 
@@ -142,7 +142,7 @@ def load_seed_probe_config(path: Union[str, Path] = CONFIG_PATH) -> Dict[str, An
     """
     data = section(SECTION, "DiT", path).get("data") or {}
 
-    ignored = sorted(key for key in FIXED_SETTINGS if key in data)
+    ignored = sorted(key for key in (*FIXED_SETTINGS, "mode") if key in data)
 
     if ignored:
         LOGGER.warning(
@@ -379,17 +379,15 @@ def evaluate_seed_matrix(
         else:
             probe, info = train_probe(x_train, y_train, config, device)
 
+        splits = [("train", x_train, y_train)]
         fitted: Dict[str, Any] = {"num_train": len(train_index)}
 
         if early_stopping:
             fitted["num_val"] = len(val_index)
+            splits.append(("val", x[val_t], y_val))
 
         fitted["num_test"] = len(test_index)
         fitted.update(info)
-        splits = [("train", x_train, y_train)]
-
-        if early_stopping:
-            splits.append(("val", x[val_t], y_val))
 
         for split, features, y in splits:
             logits = predict(probe, features, config["batch_size"], device)

@@ -11,7 +11,7 @@ official test set for testing). The feature extractors compared:
 
 | `selected_model` | Model | Code | Features |
 | --- | --- | --- | --- |
-| `DiT` | CogVideoX-2B, VideoREPA-2B | `models/DiTs` | Transformer blocks on VAE latents, forward-noised (Gaussian) or DDIM-inverted, at several noise levels |
+| `CogVideoX-2b`, `Video-repa-2b` (`DiT`: both) | CogVideoX-2B, VideoREPA-2B | `models/DiTs` | Transformer blocks on VAE latents, forward-noised (Gaussian) or DDIM-inverted, at several noise levels |
 | `vjepa1` | V-JEPA 1 (ViT-L/16) | `models/vjepa1` | Frozen encoder blocks on clean video |
 | `videomae` | VideoMAEv2 (ViT-B, VideoREPA's teacher) | `models/videomae` | Frozen encoder blocks on clean video |
 
@@ -55,7 +55,7 @@ from the course cluster and must be edited before running. It has three parts:
 
 | Part | Holds |
 | --- | --- |
-| `selected_model` | the model `cache_data.py` and `probe.py` run: `DiT`, `videomae` or `vjepa1`, or a list such as `[videomae, vjepa1]` to run them in turn |
+| `selected_model` | the models `cache_data.py` and `probe.py` run: `CogVideoX-2b`, `Video-repa-2b` (or `DiT` for both), `videomae` or `vjepa1`, or a list such as `[videomae, vjepa1, CogVideoX-2b]` to run them in turn |
 | common sections: `preprocess_physion`, `cache_data`, `probe` | the settings shared by every model (dataset, data and cache paths, pooling, probe training, metrics) |
 | model sections: `DiT`, `videomae`, `vjepa1` | each model's own sections (`DiT`: `inference`, `get_activations`, `recon`, `seed_probe`; encoders: `model`, `get_activations`) plus, under a common section's name, only the values that differ for that model |
 
@@ -136,8 +136,8 @@ trimmed to the frames before `start_frame_for_prediction` before the frames are 
 
 ### DiT specifics (`DiT.cache_data`)
 
-`DiT.cache_data.model` (`CogVideoX-2b`, `Video-repa-2b`) and `mode` are lists; every
-combination is cached:
+Every combination of the DiT models in `selected_model` and the modes in
+`DiT.cache_data.noise_modes` is cached:
 
 - `fw_noised`: Gaussian forward noising at `noise_timesteps`. With a list of
   `gaussian_seed` values it writes one cache per seed (needed for `seed_probe_DiT.py`).
@@ -160,9 +160,12 @@ python -m models.videomae.get_activations --video_path ./clip.mp4   # or models.
 ## Stage 2: run the probes
 
 Set `selected_model`, then the `probe` section: `dataset` (one or a list, probed in
-turn), `result_output_root`, and the training and early-stopping settings. Each model's
-own `probe.data` sets `physion_root` and `phys2_root`: the roots its caches are searched
-under, for each dataset. For `DiT`, `probe.data.model` and `mode` also pick the caches.
+turn), `result_output_root`, and the training and early-stopping settings, shared by every model.
+`probe.data` sets `physion_root` and `phys2_root`: one root per dataset, holding the caches
+of every model (e.g. `DiTs/<model>_<mode>`, `VideoMAEv2`, `VJEPA1`). Each run finds its
+cache folder by name at any depth under the root. The DiT models in `selected_model`, each
+with every mode in `probe.data.noise_modes`, pick the DiT caches; the encoders ignore
+`noise_modes`.
 Then:
 
 ```bash
@@ -174,8 +177,9 @@ One linear probe is trained per (noise level, layer, pooling) for DiT caches, an
 
 - **IntPhys2:** `cv_folds`-fold cross-validation grouped by scene. Early stopping uses
   a validation split of each fold's training scenes.
-- **Physion++:** trains on `readout_data` and tests on `test_data`. Early stopping is
-  scored on the test set, so those metrics are optimistic.
+- **Physion++:** trains on `readout_data` and tests on `test_data`. Early stopping uses
+  a validation split of `readout_data`'s scenes (`scenario_subfolder`), so `test_data`
+  is only scored.
 
 Results go to `<result_output_root>/<dataset>/`:
 
