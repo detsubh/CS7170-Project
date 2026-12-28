@@ -1,0 +1,522 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+
+  <!-- Primary Meta Tags -->
+  <meta name="title" content="Does Representation Alignment Make Video Diffusion Models Understand Intuitive Physics Better?">
+  <meta name="description" content="Linear probes on frozen activations of CogVideoX-2B, VideoREPA-2B, V-JEPA and VideoMAEv2 test how much intuitive physics a video diffusion transformer encodes, on IntPhys2 and Physion++.">
+  <meta name="keywords" content="intuitive physics, video diffusion, representation alignment, VideoREPA, CogVideoX, V-JEPA, VideoMAEv2, linear probing, IntPhys2, Physion++">
+  <meta name="author" content="Tuhin Subhra De, Ayub Nur">
+  <meta name="robots" content="index, follow">
+  <meta name="language" content="English">
+
+  <!-- Open Graph -->
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="Northeastern University">
+  <meta property="og:title" content="Does Representation Alignment Make Video Diffusion Models Understand Intuitive Physics Better?">
+  <meta property="og:description" content="Linear probes on frozen activations of CogVideoX-2B, VideoREPA-2B, V-JEPA and VideoMAEv2 test how much intuitive physics a video diffusion transformer encodes, on IntPhys2 and Physion++.">
+  <meta property="og:url" content="https://detsubh.github.io/CS7170-Project/">
+  <!-- TODO: add a 1200x630 preview image at static/images/social_preview.png and uncomment
+  <meta property="og:image" content="https://detsubh.github.io/CS7170-Project/static/images/social_preview.png">
+  -->
+
+  <!-- Twitter -->
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Does Representation Alignment Make Video Diffusion Models Understand Intuitive Physics Better?">
+  <meta name="twitter:description" content="Linear probes on frozen activations of CogVideoX-2B, VideoREPA-2B, V-JEPA and VideoMAEv2 test how much intuitive physics a video diffusion transformer encodes.">
+
+  <meta name="theme-color" content="#2563eb">
+
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="preconnect" href="https://ajax.googleapis.com">
+  <link rel="preconnect" href="https://cdn.jsdelivr.net">
+
+  <title>Does Representation Alignment Make Video Diffusion Models Understand Intuitive Physics Better?</title>
+
+  <link rel="icon" type="image/x-icon" href="static/images/favicon.ico">
+  <link rel="apple-touch-icon" href="static/images/favicon.ico">
+
+  <link rel="stylesheet" href="static/css/bulma.min.css">
+  <link rel="stylesheet" href="static/css/index.css">
+
+  <link rel="preload" href="static/css/bulma-carousel.min.css" as="style" onload="this.onload=null;this.rel='stylesheet'">
+  <link rel="preload" href="static/css/bulma-slider.min.css" as="style" onload="this.onload=null;this.rel='stylesheet'">
+  <link rel="preload" href="static/css/fontawesome.all.min.css" as="style" onload="this.onload=null;this.rel='stylesheet'">
+  <link rel="preload" href="https://cdn.jsdelivr.net/gh/jpswalsh/academicons@1/css/academicons.min.css" as="style" onload="this.onload=null;this.rel='stylesheet'">
+  <noscript>
+    <link rel="stylesheet" href="static/css/bulma-carousel.min.css">
+    <link rel="stylesheet" href="static/css/bulma-slider.min.css">
+    <link rel="stylesheet" href="static/css/fontawesome.all.min.css">
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/jpswalsh/academicons@1/css/academicons.min.css">
+  </noscript>
+
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+
+  <script defer src="https://ajax.googleapis.com/ajax/libs/jquery/3.5.1/jquery.min.js"></script>
+  <script defer src="static/js/fontawesome.all.min.js"></script>
+  <script defer src="static/js/bulma-carousel.min.js"></script>
+  <script defer src="static/js/bulma-slider.min.js"></script>
+  <script defer src="static/js/index.js"></script>
+
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "ScholarlyArticle",
+    "headline": "Does REPA Make Video Diffusion Models Understand Intuitive Physics Better?",
+    "description": "Linear probes on frozen activations of CogVideoX-2B, VideoREPA-2B, V-JEPA and VideoMAEv2 test how much intuitive physics a video diffusion transformer encodes, on IntPhys2 and Physion++.",
+    "author": [
+      {
+        "@type": "Person",
+        "name": "Tuhin Subhra De",
+        "url": "https://detsubh.github.io/",
+        "affiliation": { "@type": "Organization", "name": "Khoury College of Computer Sciences, Northeastern University" }
+      },
+      {
+        "@type": "Person",
+        "name": "Ayub Nur",
+        "url": "https://www.ayubnur.com/",
+        "affiliation": { "@type": "Organization", "name": "Khoury College of Computer Sciences, Northeastern University" }
+      }
+    ],
+    "url": "https://detsubh.github.io/CS7170-Project/",
+    "keywords": ["intuitive physics", "video diffusion", "representation alignment", "linear probing"],
+    "isAccessibleForFree": true
+  }
+  </script>
+
+  <style>
+    .method-table td, .method-table th { vertical-align: middle; }
+    .stage-box { border-left: 4px solid #2563eb; padding-left: 1rem; margin-bottom: 1.25rem; }
+    .result-block { margin-top: 2.5rem; }
+    .result-figure { margin: 1.5rem auto; text-align: center; }
+    .result-figure img { max-width: 100%; height: auto; background: #fff; border-radius: 6px; padding: 0.5rem; }
+    .result-figure.is-narrow img { max-width: 600px; }
+    .result-figure figcaption { font-size: 0.95rem; color: #4a4a4a; margin-top: 0.5rem; text-align: left; }
+    .results-carousel .item .result-figure { margin: 0; }
+    .results-carousel .item .result-figure img { display: block; margin: 0 auto; padding: 0; }
+    .results-carousel .item .result-figure.is-narrow img { width: 100%; max-width: 600px; }
+    .key-finding { border-left: 4px solid #2563eb; background: #fff; padding: 0.75rem 1rem; margin: 1rem 0; border-radius: 0 6px 6px 0; }
+  </style>
+</head>
+<body>
+
+  <button class="scroll-to-top" onclick="scrollToTop()" title="Scroll to top" aria-label="Scroll to top">
+    <i class="fas fa-chevron-up"></i>
+  </button>
+
+  <!-- Related work dropdown (the template's "More Works" menu) -->
+  <div class="more-works-container">
+    <button class="more-works-btn" onclick="toggleMoreWorks()" title="Models and datasets this project builds on">
+      <i class="fas fa-book"></i>
+      Related Work
+      <i class="fas fa-chevron-down dropdown-arrow"></i>
+    </button>
+    <div class="more-works-dropdown" id="moreWorksDropdown">
+      <div class="dropdown-header">
+        <h4>Models and Datasets Used</h4>
+        <button class="close-btn" onclick="toggleMoreWorks()">
+          <i class="fas fa-times"></i>
+        </button>
+      </div>
+      <div class="works-list">
+        <a href="https://huggingface.co/aHapBean/VideoREPA" class="work-item" target="_blank">
+          <div class="work-info">
+            <h5>VideoREPA</h5>
+            <p>CogVideoX fine-tuned with representation alignment to a video foundation model.</p>
+            <span class="work-venue">Model</span>
+          </div>
+          <i class="fas fa-external-link-alt"></i>
+        </a>
+        <a href="https://github.com/THUDM/CogVideoX" class="work-item" target="_blank">
+          <div class="work-info">
+            <h5>CogVideoX</h5>
+            <p>Text-to-video diffusion transformer; the 2B model is the baseline here.</p>
+            <span class="work-venue">Model</span>
+          </div>
+          <i class="fas fa-external-link-alt"></i>
+        </a>
+        <a href="https://github.com/facebookresearch/jepa" class="work-item" target="_blank">
+          <div class="work-info">
+            <h5>V-JEPA</h5>
+            <p>Self-supervised video encoder trained by feature prediction.</p>
+            <span class="work-venue">Model</span>
+          </div>
+          <i class="fas fa-external-link-alt"></i>
+        </a>
+        <a href="https://github.com/OpenGVLab/VideoMAEv2" class="work-item" target="_blank">
+          <div class="work-info">
+            <h5>VideoMAEv2</h5>
+            <p>Masked video autoencoder; its distilled ViT-B is VideoREPA's alignment teacher.</p>
+            <span class="work-venue">Model</span>
+          </div>
+          <i class="fas fa-external-link-alt"></i>
+        </a>
+        <a href="https://github.com/facebookresearch/IntPhys2" class="work-item" target="_blank">
+          <div class="work-info">
+            <h5>IntPhys2</h5>
+            <p>Possible vs. impossible videos for intuitive-physics evaluation.</p>
+            <span class="work-venue">Dataset</span>
+          </div>
+          <i class="fas fa-external-link-alt"></i>
+        </a>
+        <a href="https://dingmyu.github.io/physion_v2/" class="work-item" target="_blank">
+          <div class="work-info">
+            <h5>Physion++</h5>
+            <p>Physical prediction benchmark with latent physical properties (mass, friction, elasticity, deformability).</p>
+            <span class="work-venue">Dataset</span>
+          </div>
+          <i class="fas fa-external-link-alt"></i>
+        </a>
+      </div>
+    </div>
+  </div>
+
+  <main id="main-content">
+  <section class="hero">
+    <div class="hero-body">
+      <div class="container is-max-desktop">
+        <div class="columns is-centered">
+          <div class="column has-text-centered">
+            <h1 class="title is-1 publication-title">Does REPA Make Video Diffusion Models Understand Intuitive Physics Better?</h1>
+            <div class="is-size-5 publication-authors">
+              <span class="author-block"><a href="https://detsubh.github.io/" target="_blank">Tuhin Subhra De</a>,</span>
+              <span class="author-block"><a href="https://www.ayubnur.com/" target="_blank">Ayub Nur</a></span>
+            </div>
+
+            <div class="is-size-5 publication-authors">
+              <span class="author-block">Khoury College of Computer Sciences, Northeastern University</span>
+              <!-- TODO: add venue here -->
+            </div>
+
+            <div class="column has-text-centered">
+              <div class="publication-links">
+                <span class="link-block">
+                  <a href="static/pdfs/final_paper.pdf" target="_blank"
+                     class="external-link button is-normal is-rounded is-dark">
+                    <span class="icon"><i class="fas fa-file-pdf"></i></span>
+                    <span>Paper</span>
+                  </a>
+                </span>
+                <span class="link-block">
+                  <a href="https://github.com/detsubh/CS7170-Project" target="_blank"
+                     class="external-link button is-normal is-rounded is-dark">
+                    <span class="icon"><i class="fab fa-github"></i></span>
+                    <span>Code</span>
+                  </a>
+                </span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Abstract -->
+  <section class="section hero is-light">
+    <div class="container is-max-desktop">
+      <div class="columns is-centered has-text-centered">
+        <div class="column is-four-fifths">
+          <h2 class="title is-3">Abstract</h2>
+          <div class="content has-text-justified">
+            <p>
+              Video diffusion models produce realistic clips that still violate basic physics.
+              VideoREPA addresses this by aligning the token-relation structure of an intermediate
+              CogVideoX layer with a frozen VideoMAEv2 encoder, and reports more physically
+              plausible generations. We ask whether this alignment also changes what the model
+              represents, making intuitive-physics information more <em>linearly decodable</em>
+              from the diffusion transformer's activations.
+            </p>
+            <p>
+              Probing a diffusion model on real videos first requires placing each video at a noise
+              level. We find that adding random Gaussian noise lands an order of magnitude farther
+              from the model's trajectory than inversion, and introduces a slight dependence on the
+              noise seed. We compare it with four inversion schemes and adopt the best one for our
+              experiments, although forward noising remains a much cheaper alternative with similar
+              probe performance. We then train linear probes on CogVideoX, VideoREPA, VideoMAEv2
+              and V-JEPA using two challenging benchmarks, IntPhys&nbsp;2 and Physion++.
+            </p>
+            <p>
+              On IntPhys&nbsp;2, all models carry a weak physics signal, and alignment leaves it
+              essentially unchanged. VideoMAEv2, VideoREPA's own teacher, reaches an AUROC of 0.68
+              against 0.61&ndash;0.63 for the diffusion transformers, yet this advantage does not
+              transfer through alignment. On Physion++, all models remain close to chance.
+            </p>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Method -->
+  <section class="section">
+    <div class="container is-max-desktop">
+      <h2 class="title is-3 has-text-centered">Setup</h2>
+      <h3 class="title is-4">Feature extractors</h3>
+      <div class="table-container">
+        <table class="table is-fullwidth is-striped method-table">
+          <thead>
+            <tr><th>Model</th><th>Input</th><th>Features</th><th>Pooled size</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>CogVideoX-2B</td>
+              <td rowspan="2">VAE latents, forward-noised (Gaussian) or DDIM-inverted, at several noise levels</td>
+              <td rowspan="2">Transformer blocks</td>
+              <td rowspan="2">1920</td>
+            </tr>
+            <tr><td>VideoREPA-2B</td></tr>
+            <tr><td>V-JEPA (ViT-L/16)</td><td>Clean video</td><td>Encoder blocks</td><td>1024</td></tr>
+            <tr><td>VideoMAEv2 (ViT-B, distilled)</td><td>Clean video</td><td>Encoder blocks</td><td>768</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3 class="title is-4">Datasets</h3>
+      <div class="content">
+        <ul>
+          <li>
+            <strong>IntPhys2</strong> (<code>Main</code> split, 1012 labelled videos):
+            cross-validation grouped by scene, so that a probe is never tested on a scene it saw
+            during training.
+          </li>
+          <li>
+            <strong>Physion++</strong> (10 scenarios on mass, friction, elasticity and
+            deformability): probes train on the readout set and are scored on the official test
+            set. Due to compute limits we use half of the videos of each scenario (784 in total:
+            400 train, 384 test).
+          </li>
+        </ul>
+        <p>
+          We additionally measure how faithfully DDIM inversion reconstructs the input video, and
+          whether probes trained on one Gaussian noise seed transfer to another.
+        </p>
+      </div>
+    </div>
+  </section>
+
+  <!-- Results -->
+  <section class="section hero is-light">
+    <div class="container is-max-desktop">
+      <h2 class="title is-3 has-text-centered">Results</h2>
+      <!-- 1. Forward vs inverse noising -->
+      <div class="result-block">
+        <h3 class="title is-4">Forward vs. inverse noising</h3>
+        <div class="content has-text-justified">
+          <p>
+            A diffusion transformer must see a real video at some noise level before it can be
+            probed. We compare the standard Gaussian forward noising with four DDIM inversion
+            schemes (Euler, Heun, fixed-point iteration and the iteration-free estimator, IFE) on
+            10 OpenVid-1M videos. We measure the error against a 1000-step reference trajectory
+            and the PSNR of the video regenerated from the inverted noise.
+          </p>
+        </div>
+        <div class="carousel results-carousel">
+          <div class="item">
+            <figure class="result-figure">
+              <img src="static/images/results/plots/reconstruction_vs_inv_time.png" alt="Inversion cost versus trajectory error and PSNR">
+              <figcaption>
+                <strong>Inversion cost vs. quality.</strong> Trajectory error (left) and reconstruction
+                PSNR (right) against wall-clock time. IFE is the only method on both Pareto frontiers at
+                Euler's cost, so we use it for all inverse-noising experiments.
+              </figcaption>
+            </figure>
+          </div>
+          <div class="item">
+            <figure class="result-figure">
+              <img src="static/images/results/tables/inversion%20comparison.jpg" alt="Table comparing inversion methods by cost, trajectory error and PSNR">
+              <figcaption>
+                <strong>Inversion methods on CogVideoX-2B.</strong> Gaussian noising is free but lands
+                an order of magnitude off the model's trajectory. IFE costs the same as Euler, cuts its
+                error by 30% and nearly doubles reconstruction PSNR.
+              </figcaption>
+            </figure>
+          </div>
+        </div>
+        <div class="content has-text-justified">
+          <p>
+            We then probe the DiTs with both modes. Despite the large gap in trajectory error, the
+            effect on probe quality is small.
+          </p>
+        </div>
+        <figure class="result-figure">
+          <img src="static/images/results/tables/forward%20vs%20inverse%20noising.jpg" alt="Table of best probes with forward vs inverse noising" loading="lazy">
+          <figcaption>
+            <strong>Best linear probe with forward vs. inverse noising.</strong> Inverse noising
+            matches or slightly exceeds forward noising in AUROC for both DiTs on both benchmarks,
+            but the margins are within the fold-wise standard deviations.
+          </figcaption>
+        </figure>
+        <div class="key-finding">
+          IFE inversion is deterministic and follows the model's trajectory far more closely, but
+          it costs over ten times the GPU hours for only a marginal gain in probe performance.
+          Forward noising remains a practical alternative.
+        </div>
+      </div>
+
+      <!-- 2. Temporal vs collapsed features -->
+      <div class="result-block">
+        <h3 class="title is-4">Temporal vs. collapsed features</h3>
+        <div class="content has-text-justified">
+          <p>
+            <em>Collapsed</em> features average all tokens of a block into one vector.
+            <em>Temporal</em> features pool over space and over short temporal strides, which keeps
+            a coarse picture of how the video evolves.
+          </p>
+        </div>
+        <figure class="result-figure">
+          <img src="static/images/results/tables/temporal%20vs%20collapsed%20features.jpg" alt="Table of best probes with temporal vs collapsed features" loading="lazy">
+          <figcaption>
+            <strong>Best linear probe of every model with temporal vs. collapsed features.</strong>
+            Temporal pooling is better for all four models on IntPhys&nbsp;2. On Physion++ it
+            matches or slightly improves AUROC, with mixed accuracy.
+          </figcaption>
+        </figure>
+        <div class="key-finding">
+          Keeping coarse temporal order helps plausibility judgments, so the remaining experiments
+          use temporal features (and inverse noising for the DiTs).
+        </div>
+      </div>
+
+      <!-- 3. Probing intuitive physics -->
+      <div class="result-block">
+        <h3 class="title is-4">Probing intuitive physics</h3>
+        <h4 class="title is-5">Overall comparison</h4>
+        <figure class="result-figure is-narrow">
+          <img src="static/images/results/plots/median_bars_auroc.png" alt="Median test AUROC over all probes per model" loading="lazy">
+          <figcaption>
+            <strong>Median test AUROC over all probes of each model.</strong> Every model is above
+            chance on both benchmarks. On IntPhys&nbsp;2 the video encoders, led by VideoMAEv2, are
+            clearly ahead of the DiTs; on Physion++ the models overlap.
+          </figcaption>
+        </figure>
+
+        <h4 class="title is-5">Where does physics live?</h4>
+        <div class="carousel results-carousel">
+          <div class="item">
+            <figure class="result-figure">
+              <img src="static/images/results/plots/heatmap_auroc_phys2.png" alt="IntPhys 2 AUROC heatmap by DiT block and noise level">
+              <figcaption>
+                <strong>IntPhys&nbsp;2: test AUROC by DiT block and noise level</strong> for CogVideoX-2B
+                and VideoREPA-2B. The signal is concentrated in a band that starts abruptly at block 9,
+                at low to intermediate noise. Both models have their best probe at block 9.
+              </figcaption>
+            </figure>
+          </div>
+          <div class="item">
+            <figure class="result-figure">
+              <img src="static/images/results/plots/heatmap_auroc_physion_pp.png" alt="Physion++ AUROC heatmap by DiT block and noise level">
+              <figcaption>
+                <strong>Physion++: test AUROC by DiT block and noise level.</strong> Almost every cell is
+                slightly above chance, but the landscape is flat and irregular with no well-defined
+                region, and the best probes lie in different places for the two models.
+              </figcaption>
+            </figure>
+          </div>
+        </div>
+        <figure class="result-figure">
+          <img src="static/images/results/plots/layerwise_median_auroc.png" alt="Median test AUROC per block against relative depth" loading="lazy">
+          <figcaption>
+            <strong>Median test AUROC per block against relative depth.</strong> On IntPhys&nbsp;2 the
+            DiTs peak about a third of the way through and then decline toward chance, while
+            VideoMAEv2 peaks later and higher. On Physion++ the curves are flat with no clear depth
+            trend.
+          </figcaption>
+        </figure>
+
+        <h4 class="title is-5">Does representation alignment help?</h4>
+        <figure class="result-figure">
+          <img src="static/images/results/plots/matched_probes_auroc.png" alt="VideoREPA-2B vs CogVideoX-2B AUROC over matched probes" loading="lazy">
+          <figcaption>
+            <strong>VideoREPA-2B vs. CogVideoX-2B over matched probes</strong> (same block and noise
+            level). On IntPhys&nbsp;2 the two are strongly correlated (R&sup2;&nbsp;=&nbsp;0.86) and
+            neither is clearly ahead. On Physion++ the relation is weaker (R&sup2;&nbsp;=&nbsp;0.59)
+            and CogVideoX-2B wins more often.
+          </figcaption>
+        </figure>
+        <div class="key-finding">
+          Representation alignment does not make intuitive physics more linearly decodable. The
+          baseline DiT and its aligned counterpart are almost indistinguishable, and the teacher
+          VideoMAEv2's advantage on IntPhys&nbsp;2 does not carry over to VideoREPA.
+        </div>
+      </div>
+
+      <!-- 4. Seed variation -->
+      <div class="result-block">
+        <h3 class="title is-4">Seed variation in forward noising</h3>
+        <div class="content has-text-justified">
+          <p>
+            Forward noising draws one random noise sample per video. To test whether this matters,
+            we forward-noise every IntPhys&nbsp;2 video with five seeds and check whether a probe
+            trained on one noise draw still works on another. We use CogVideoX-2B's best
+            configuration (t&nbsp;=&nbsp;600, block 9, temporal features).
+          </p>
+        </div>
+        <div class="carousel results-carousel">
+          <div class="item">
+            <figure class="result-figure is-narrow">
+              <img src="static/images/results/plots/per%20seed%20auroc.png" alt="Same-seed vs cross-seed AUROC per training seed">
+              <figcaption>
+                <strong>Same-seed vs. cross-seed AUROC per training seed.</strong> Every training seed
+                shows a small, consistent drop (about 0.02 AUROC) when tested on the other seeds.
+              </figcaption>
+            </figure>
+          </div>
+          <div class="item">
+            <figure class="result-figure">
+              <img src="static/images/results/tables/seed%20results.jpg" alt="Train-seed by test-seed accuracy and AUROC table">
+              <figcaption>
+                <strong>Train seed &times; test seed accuracy and AUROC.</strong> The diagonal (same
+                seed) is consistently the highest; probes lose a little performance on a different seed.
+              </figcaption>
+            </figure>
+          </div>
+        </div>
+        <div class="key-finding">
+          The noise seed slightly permutes how concepts are laid out in the hidden dimension,
+          causing a minor but consistent cross-seed drop. Forward noising is usable, with a slight
+          sensitivity to the seed.
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- BibTeX -->
+  <section class="section" id="BibTeX">
+    <div class="container is-max-desktop content">
+      <div class="bibtex-header">
+        <h2 class="title">BibTeX</h2>
+        <button class="copy-bibtex-btn" onclick="copyBibTeX()" title="Copy BibTeX to clipboard">
+          <i class="fas fa-copy"></i>
+          <span class="copy-text">Copy</span>
+        </button>
+      </div>
+      <pre id="bibtex-code"><code>@misc{de2026repaphysics,
+  title={Does Representation Alignment Make Video Diffusion Models Understand Intuitive Physics Better?},
+  author={De, Tuhin Subhra and Nur, Ayub},
+  year={2026},
+  url={https://detsubh.github.io/CS7170-Project/}
+}</code></pre>
+    </div>
+  </section>
+  </main>
+
+  <footer class="footer">
+    <div class="container">
+      <div class="columns is-centered">
+        <div class="column is-8">
+          <div class="content">
+            <p>
+              This page was built using the <a href="https://github.com/eliahuhorwitz/Academic-project-page-template" target="_blank">Academic Project Page Template</a> which was adopted from the <a href="https://nerfies.github.io" target="_blank">Nerfies</a> project page.
+            </p>
+          </div>
+        </div>
+      </div>
+    </div>
+  </footer>
+
+</body>
+</html>
