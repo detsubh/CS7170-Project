@@ -1,69 +1,13 @@
 #!/usr/bin/env python3
 
 """
-Cache pooled activations of videos for linear probing, for the model(s)
-selected in args.yaml (selected_model: DiT, CogVideoX-2b, Video-repa-2b,
-videomae, vjepa1, or a list, cached in turn); read back by probe.py (cache
-layout in data.py). Settings: the cache_data section of args.yaml,
-deep-merged with the selected model's own cache_data section (config.py).
+Cache pooled video activations for linear probing.
 
-Every model shares the dataset handling below, the resume logic (videos
-whose .pt exists are skipped; files are written under a temporary name),
-and the pooling of each tapped block's (batch, tokens, dim) output on the
-GPU with every activation_pooling:
-    mean          -> (dim,): mean over all tokens.
-    spatial_mean  -> (chunks, dim): each chunk of spatial_pooling_stride
-                     temporal tokens averaged over its tokens and space.
+Runs the models in selected_model (args.yaml) over IntPhys2 or Physion++. DiT
+models use forward-noised or DDIM-inverted latents; VideoMAEv2 and V-JEPA use
+clean videos. Already cached videos are skipped, so runs can be resumed.
 
-DiT (CogVideoX-2b, VideoREPA-2b; the DiT models of selected_model x
-DiT.cache_data.noise_modes)
-    The videos' clean VAE latents are noised, and each noised latent goes
-    once through the Transformer. spatial_mean drops the first of the 13
-    latent frames: (3, 1920) for stride 4.
-    fw_noised
-        Forward noising q(x_t | x_0): z_t = sqrt(abar_t) z_0 + sqrt(1 -
-        abar_t) eps for every noise_timesteps value t, each z_t passed once
-        through the Transformer with label t. eps is one draw per video
-        (generator seeded with gaussian_seed, reset per video), shared by all
-        timesteps. Keys: t<t>_layer<l>_<pooling>. gaussian_seed may be a
-        list: one complete cache per seed,
-        <output_root>/<model>_fw_noised/<seed>/<split>, with each video
-        VAE-encoded once.
-    inv_noised
-        DDIM inversion (reconstruct_DiT.py's ife method) on an
-        inversion_steps grid from t = 0 to 999. Step k's activations are
-        tapped from IFE's own k-th network call, on (z_hat_k, label
-        grid[k + 1]); inversion stops after the last requested step. Keys:
-        step<k>_layer<l>_<pooling>.
-    Output: <output_root>/<model>_<mode>/<split>. With an empty prompt, the
-    T5 embedding of "" is read from null_text_embedding_path (default
-    <output_root>/null_text_embedding.pt); if missing, it is encoded once and
-    saved there, and the Transformer pipeline is loaded without T5. With
-    several GPUs (num_gpus, default all visible), one process per GPU loads
-    its own model copy and encodes a disjoint round-robin shard.
-
-videomae (VideoMAEv2), vjepa1 (V-JEPA)
-    Each clean video goes once through the frozen encoder (settings: the
-    model's model section); every tapped block is pooled. No first token is
-    dropped: VideoMAEv2's 24 x 10 x 15 grid gives (3, 768) for stride 8
-    (its first video frame is dropped before encoding), V-JEPA's 8 x 14 x
-    14 grid (2, 1024) for stride 4. Keys: layer<l>_<pooling>. Output:
-    <output_root>/VideoMAEv2/<split> or <output_root>/VJEPA1/<split>.
-
-cache_data.dataset selects the videos:
-    phys2       IntPhys2, <data_root>/<split>/metadata.csv (split defaults
-                to Main) -> <output dir>/<split>. Metadata columns used:
-                SceneIndex, file_name, condition, type ({1,2}_Possible -> 1,
-                {1,2}_Impossible -> 0).
-    physion_pp  Physion++ from preprocess_physion.py:
-                <data_root>/{readout_data,test_data}/<category>/videos/*.mp4.
-                Each video is trimmed to the frames before
-                start_frame_for_prediction, then num_frames are sampled
-                uniformly. Both splits are cached in one pass into
-                <output dir>/readout_data and <output dir>/test_data, with a
-                metadata.csv mapping onto the IntPhys2 columns.
-
-    python cache_data.py
+    python S2_cache_data.py
 """
 
 import gc
@@ -122,7 +66,7 @@ class LazyModule:
 
 dit_diffusion = LazyModule("models.DiTs.diffusion")
 dit_activations = LazyModule("models.DiTs.get_activations")
-dit_recon = LazyModule("models.DiTs.reconstruct_DiT")
+dit_recon = LazyModule("S1_inversion_traj_DiT")
 dit_utils = LazyModule("models.DiTs.utils")
 dit_video = LazyModule("models.DiTs.video_processing")
 diffusers_torch_utils = LazyModule("diffusers.utils.torch_utils")
@@ -1043,7 +987,7 @@ def forward_batch_activations(
 
     eps is one draw per video from a generator seeded with gaussian_seed and
     reset per video, so a video's noise doesn't depend on batching; it is
-    shared by every timestep (as reconstruct_DiT.py's gaussian method).
+    shared by every timestep (as S1_inversion_traj_DiT.py's gaussian method).
     """
     transformer = pipe.transformer
     batch_size, latent_frames = latents.shape[:2]

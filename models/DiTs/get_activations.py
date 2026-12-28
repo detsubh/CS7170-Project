@@ -1,21 +1,13 @@
 #!/usr/bin/env python3
 
 """
-CogVideoX-2B Transformer activations for an input video: the video is
-VAE-encoded, noised to a diffusion timestep, passed once through the
-Transformer, and the outputs of the selected blocks are recorded.
+Record CogVideoX Transformer activations for an input video.
 
-Model settings and inference.video_path come from the DiT.inference section
-of the root args.yaml; activation settings (features_dir, layers, timestep,
-prompt, seed) from its DiT.get_activations section.
+The video is VAE-encoded, noised to a chosen timestep and passed once through
+the Transformer, recording the selected blocks' outputs. Settings come from the
+DiT sections of args.yaml.
 
-    python get_activations.py --video_path ./clip.mp4
-
-From Python:
-
-    result = collect_activations(pipe, video, noise_timestep=500,
-                                 layer_indices=[0, 15, 29])
-    result.activations[15]  # (batch, tokens, 1920)
+    python -m models.DiTs.get_activations --video_path ./clip.mp4
 """
 
 import argparse

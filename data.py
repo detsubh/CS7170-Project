@@ -1,47 +1,12 @@
 #!/usr/bin/env python3
 
 """
-IntPhys2 / Physion++ data loading for linear probes, from the cache written
-by cache_data.py. Raw videos are never read here.
+Load IntPhys2 / Physion++ data for linear probes from the cache written by
+S2_cache_data.py; raw videos are never read here.
 
-Cache layout (this module owns the format), one dir per split:
-
-    <cache_root>/<split>/
-        cache_config.json   encoding settings (num_frames, height, width,
-                            model, model_path, dtype, layers, prompt, ...)
-        metadata.csv        one row per video: name, SceneIndex, scene,
-                            file_name, condition, type, label, cache_file
-        videos/<name>.pt    dict: label, condition, scene, SceneIndex,
-                            file_name, plus
-                              latents: fp16 (13, 16, 60, 90)   [latent caches]
-                              activations: {key: fp16}          [all caches]
-
-metadata.csv is written last, so a cache without it is incomplete. label is
-1 for possible and 0 for impossible. scene is the base SceneIndex (0, 0_1,
-0_2 are generations of scene 0) and drives the train/test split.
-
-Latent caches: activations keyed by activation_key(timestep, layer, seed),
-shape (1920,) for pooling mean, (latent frames, 1920) for time, (tokens,
-1920) for none. Selected as timesteps x layers x seeds, stacked as
-(timesteps, layers, seeds, *shape); None selects all cached values, a list
-those values, an int one value with its dimension dropped.
-
-Noised activation caches (<output_root>/<model>_<fw_noised|inv_noised>/<split>/):
-no latents; activations keyed by forward_activation_key(t, layer, pooling)
-or inverse_activation_key(step, layer, pooling), pooling mean -> (1920,) or
-spatial_mean -> ((latent_frames - 1) / spatial_pooling_stride, 1920), e.g. (3, 1920). cache_config.json
-adds dataset (phys2 | physion_pp), frame_sampling, activation_pooling,
-spatial_pooling_stride and noising: "forward" (gaussian_seed,
-noise_timesteps) or "inverse" (method, inversion_steps, grid,
-noise_level_steps, step_timesteps; step k is made at timestep
-step_timesteps[k] = grid[k + 1]). Read with CachedNoisedActivationDataset.
-
-Physion++ caches have splits readout_data (train) and test_data (test)
-instead of split_by_scene; metadata.csv has the same columns (name =
-video_name, condition = category, SceneIndex = scene = scenario_subfolder,
-type = readout/test) plus extras that load_cache_metadata ignores.
-
-    python data.py --cache_root <cache dir> --feature activations --timesteps 300 --layers 10 18 --seeds 0 1
+Each split directory holds cache_config.json (encoding settings), metadata.csv
+(one row per video; label 1 = possible, 0 = impossible) and videos/<name>.pt
+(activations or latents). Splits are grouped by scene.
 """
 
 import argparse

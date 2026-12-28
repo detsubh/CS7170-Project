@@ -1,26 +1,11 @@
 #!/usr/bin/env python3
 
 """
-The project's single settings file, args.yaml (codebase root), and how a
-script reads its section from it.
+Read the project's settings file, args.yaml.
 
-args.yaml has three parts:
-    selected_model   the models cache_data.py and probe.py run: one name or
-                     a list (run in turn), each a family of MODEL_FAMILIES
-                     (DiT, videomae, vjepa1) or a DiT model of DIT_MODELS
-                     (CogVideoX-2b, Video-repa-2b), any case. A DiT model
-                     selects the DiT family with that model; DiT itself
-                     selects every DiT model.
-    common sections  COMMON_SECTIONS (preprocess_physion, cache_data, probe):
-                     the settings every model shares.
-    model sections   one per family (DiT, videomae, vjepa1). Each holds the
-                     sections only that family has (DiT: inference, recon,
-                     get_activations, seed_probe; encoders: model,
-                     get_activations) and, under a common section's name,
-                     the settings that differ from the common one.
-
-section(name, family) is the common section `name` deep-merged with
-<family>.<name> (family values win; nested mappings merge key by key).
+It holds the selected model(s), sections common to all models, and one section
+per model family. section(name, family) returns a common section deep-merged
+with the family's overrides.
 """
 
 import copy

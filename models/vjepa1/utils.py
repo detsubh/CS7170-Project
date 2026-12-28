@@ -4,9 +4,8 @@
 Shared helpers for the V-JEPA (v1) scripts: logging, YAML config loading,
 device and dtype selection, and model loading.
 
-The encoder is built from the vendored core/ package (the encoder files of
-facebookresearch/jepa's src/, see core/LICENSE) and loaded from its released
-.pth.tar checkpoints (checkpoint_path).
+The encoder is built from the vendored core/ package and loaded from a released
+.pth.tar checkpoint.
 """
 
 import logging

@@ -1,15 +1,13 @@
 #!/usr/bin/env python3
 
 """
-Record VideoMAEv2 encoder activations for one video.
+Record VideoMAEv2 encoder activations for a video.
 
-The preprocessed video goes once through the encoder; outputs of the selected
-blocks are recorded and the forward pass stops after the deepest one. Saves
-one layer_XX.pt per block (features_dir). Settings come from the model and
-get_activations sections of args.yaml. cache_data.py uses ActivationRecorder
-(via collect_activations) with a reduce_fn that pools each block output.
+The video goes once through the encoder, and the selected blocks' outputs are
+saved as one layer_XX.pt per block. Settings come from args.yaml.
+S2_cache_data.py reuses the recorder to pool and cache activations.
 
-    python get_activations.py [--video_path ./clip.mp4]
+    python -m models.videomae.get_activations [--video_path ./clip.mp4]
 """
 
 import argparse

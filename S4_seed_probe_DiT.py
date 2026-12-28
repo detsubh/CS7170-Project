@@ -1,50 +1,13 @@
 #!/usr/bin/env python3
 
 """
-Same-seed vs cross-seed linear probing of forward-noised IntPhys2 activations:
-does a probe trained on one noise draw still work on another? Settings:
-DiT.seed_probe section of the root args.yaml (dataset fixed to phys2, noising
-to fw_noised).
+Test whether a probe trained on one noise seed still works on another, using
+forward-noised IntPhys2 activations.
 
-Caches come from cache_data.py (fw_noised, list of gaussian_seed values):
-<train_root>/<model>_fw_noised/<seed>/Main for every numeric seed folder (or
-only seed_probe.data.seeds); all must share settings apart from gaussian_seed.
-Both experiments use cv_folds-fold (default 4) cross-validation by scene:
+Compares same-seed and cross-seed cross-validation for every probe, and writes
+CSVs, tables and figures. Settings come from DiT.seed_probe in args.yaml.
 
-    same_seed   train and test on seed s
-    cross_seed  train on seed i, test on seed j != i
-
-Folds are computed once (data.kfold_by_scene, cv_seed) on a video table shared
-by all seeds. For each probe (noise level, layer, pooling, as in probe.py) and
-fold, one probe is trained per seed i (early-stopped as in probe.py) and
-scored on the held-out videos of every seed j, giving an S x S matrix per
-fold. Metrics (seed_probe.metrics plus cross-entropy) are overall and per
-condition.
-
-Aggregation:
-    pair      per (train_seed, test_seed): mean over folds, with std over
-              folds (*_fold_std)
-    summary   per experiment: mean over its pairs (same_seed: S diagonal;
-              cross_seed: S (S - 1) others), with std over pairs
-              (*_seed_std) and mean fold std (*_fold_std). Cross-seed rows
-              also carry gap_<metric> = same_seed - cross_seed.
-
-Results in seed_probe.data.result_output_root:
-    seed_probe_folds_<model>.csv    per (probe, fold, train_seed, test_seed);
-                                    written per probe, so a run resumes
-                                    (overwrite False; same seeds, cv_folds,
-                                    cv_seed, early stopping)
-    seed_probe_pairs_<model>.csv    per (probe, train_seed, test_seed)
-    seed_probe_summary_<model>.csv  per (probe, experiment)
-    tables/   T1_same_vs_cross, T2_conditions_<metric>,
-              T3_seed_matrix_<model>_<metric> (CSV + Markdown)
-    figures/  fig1_same_vs_cross, fig2_seed_matrix, fig3_vs_layer,
-              fig3_vs_noise, fig4_conditions, fig5_per_seed (each _<metric>)
-The best probe of a model has the highest same_seed test AUROC (first of
-seed_probe.metrics if auroc is absent). Pairs, summary, tables, and figures
-are rebuilt from the folds files on every run.
-
-    python seed_probe.py
+    python S4_seed_probe_DiT.py
 """
 
 import json
@@ -57,7 +20,7 @@ import pandas as pd
 import torch
 
 from config import section
-from probe import (
+from S3_probe import (
     CONFIG_FILE,
     CONFIG_PATH,
     INTPHYS2_METADATA_KEY,
@@ -136,7 +99,7 @@ Folds = List[Tuple[np.ndarray, np.ndarray, np.ndarray]]
 
 def load_seed_probe_config(path: Union[str, Path] = CONFIG_PATH) -> Dict[str, Any]:
     """
-    The seed_probe section of args.yaml, validated like probe.py's probe
+    The seed_probe section of args.yaml, validated like S3_probe.py's probe
     section with dataset phys2 and mode fw_noised fixed. seeds is a sorted
     list of seeds, or None for every seed folder under train_root.
     """
@@ -146,7 +109,7 @@ def load_seed_probe_config(path: Union[str, Path] = CONFIG_PATH) -> Dict[str, An
 
     if ignored:
         LOGGER.warning(
-            "Ignoring %s.data %s: seed_probe.py always probes %s.",
+            "Ignoring %s.data %s: S4_seed_probe_DiT.py always probes %s.",
             SECTION,
             ignored,
             FIXED_SETTINGS,
@@ -215,7 +178,7 @@ def discover_seed_caches(config: Dict[str, Any]) -> SeedCaches:
     if not found:
         raise FileNotFoundError(
             f"No numeric seed folders under {cache_root}; cache them with "
-            "cache_data.py (fw_noised with a list of gaussian_seed values)."
+            "S2_cache_data.py (fw_noised with a list of gaussian_seed values)."
         )
 
     # With a shared metadata.csv, a cache needs only its config and videos.

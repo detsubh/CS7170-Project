@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
 
 """
-CogVideoX-2B local text-to-video inference. Settings are read from the
-inference section of args.yaml (see get_activations.py to also extract
-activations).
+Run local CogVideoX-2B text-to-video inference.
 
-    python inference.py [--config args.yaml]
+Settings are read from the DiT.inference section of args.yaml. Recommended:
+float16, 720 x 480, 49 frames, 50 inference steps.
 
-Recommended: float16, 720 x 480, 49 frames, 50 inference steps.
+    python -m models.DiTs.inference [--config args.yaml]
 """
 
 import argparse

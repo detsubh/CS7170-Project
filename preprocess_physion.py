@@ -1,28 +1,11 @@
 #!/usr/bin/env python3
 
 """
-Copy the RGB videos of selected Physion++ categories from the raw readout and
-test downloads into one flat folder per category, with a labels/timing CSV.
-Settings: the preprocess_physion section of args.yaml (config.py).
+Prepare Physion++ videos for caching.
 
-Source (raw download):
-    <readout_data_root>/readout_data_v1/<category>/<sub>/NNNN_img.mp4, NNNN.pkl
-    <test_data_root>/testdata_v1/<category>-copy{0,1}/<sub>/NNNN_img.mp4, NNNN.pkl
-    <test_data_root>/testdata_v1/physionpp-*_merge_*.csv   official test list
-copy0/copy1 are matched pairs (same <sub>/NNNN, opposite label); only the
-official test trials listed in the merge CSVs are copied.
-
-Output, per split: <output_root>/<category>/{videos/<video_name>.mp4, metadata.csv}
-video_name = <category>_<sub>_<NNNN> (readout) or
-<category>-copy<k>_<sub>_<NNNN> (test).
-
-metadata.csv columns: video_name, label (1 if the red object hits the yellow
-one), start_frame_of_the_clip, start_frame_after_curtain,
-start_frame_for_prediction (empty without a curtain), scenario_subfolder,
-source_path; test only: copy, pair_id (shared by a matched pair), official.
-
-metadata.csv is written last: a category with it is skipped unless overwrite
-is True; an incomplete one is rebuilt, reusing correctly sized videos.
+Copies the RGB videos of the selected categories from the raw readout and test
+downloads into one folder per category, with a labels/timing metadata.csv.
+Settings come from the preprocess_physion section of args.yaml.
 
     python preprocess_physion.py
 """

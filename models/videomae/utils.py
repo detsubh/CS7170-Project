@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 
 """
-Shared helpers for the VideoMAEv2 scripts: logging, YAML config loading,
-device and dtype selection, and model loading.
+Shared helpers for the VideoMAEv2 scripts: logging, YAML config loading, device
+and dtype selection, and model loading.
 
-The encoder is built from the vendored videomaev2_vit.py and loaded from a
-released VideoMAEv2 .pth checkpoint (e.g. vit_b_k710_dl_from_giant.pth).
+The encoder is built from videomaev2_vit.py and loaded from a released .pth
+checkpoint.
 """
 
 import logging

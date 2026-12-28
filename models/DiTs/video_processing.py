@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 
 """
-Video loading and preprocessing for the CogVideoX VAE. Raw videos are
-(batch, frames, 3, H, W) tensors; the VAE expects (batch, 3, frames, H, W) in
-[-1, 1], with 4k + 1 frames and a resolution divisible by 16.
+Load and preprocess videos for the CogVideoX VAE.
+
+The VAE expects (batch, 3, frames, H, W) in [-1, 1], with 4k + 1 frames and a
+resolution divisible by 16.
 """
 
 from typing import Optional

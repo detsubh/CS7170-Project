@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 
 """
-Shared helpers for the CogVideoX scripts: logging, YAML config loading,
-device and dtype selection, pipeline loading, and seeded generators.
+Shared helpers for the CogVideoX scripts: logging, YAML config loading, device
+and dtype selection, pipeline loading and seeded random generators.
 """
 
 import logging

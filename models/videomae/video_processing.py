@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
 
 """
-Video loading and preprocessing for the VideoMAEv2 encoder.
+Load and preprocess videos for the VideoMAEv2 encoder.
 
-Frames are sampled uniformly, optionally minus the first, resized bicubically,
-and ImageNet-normalized. Videos are (batch, frames, 3, H, W) tensors; the
-encoder expects (batch, 3, frames, H, W), which collect_activations permutes.
+Frames are sampled uniformly (optionally dropping the first), resized
+bicubically and ImageNet-normalized.
 """
 
 from typing import Optional

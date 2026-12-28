@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
 
 """
-Video loading and preprocessing for the V-JEPA (v1) encoder.
+Load and preprocess videos for the V-JEPA (v1) encoder.
 
-Frames are sampled uniformly, resized to a square resolution, and
-ImageNet-normalized. Videos are (batch, frames, 3, H, W) tensors; the encoder
-expects (batch, 3, frames, H, W), which collect_activations permutes.
+Frames are sampled uniformly, resized to a square resolution and
+ImageNet-normalized.
 """
 
 from typing import Optional

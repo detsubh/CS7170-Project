@@ -17,10 +17,10 @@ selected_model: [videomae, vjepa1, CogVideoX-2b, Video-repa-2b]
 # ============================================================================
 
 preprocess_physion:
-  readout_data_root: D:\Studies\northeastern\Semester Materials\Fall 26\Multimodal Video\project\items\data\readout_data_physion
-  test_data_root: D:\Studies\northeastern\Semester Materials\Fall 26\Multimodal Video\project\items\data\test_data_physion
-  output_readout_data_root: D:\Studies\northeastern\Semester Materials\Fall 26\Multimodal Video\project\items\data\processed_physion_pp\readout_data
-  output_test_data_root: D:\Studies\northeastern\Semester Materials\Fall 26\Multimodal Video\project\items\data\processed_physion_pp\test_data
+  readout_data_root: ./data/readout_data_physion
+  test_data_root: ./data/test_data_physion
+  output_readout_data_root: ./data/processed_physion_pp/readout_data
+  output_test_data_root: ./data/processed_physion_pp/test_data
   categories: ['mass_dominoes_pp', 'deform_clothhit_pp', 'bouncy_platform_pp', 'bouncy_wall_pp', 'deform_clothhang_pp',
     'friction_cloth_pp', 'friction_collision_pp', 'friction_platform_pp', 'mass_collision_pp', 'mass_waterpush_pp']
   overwrite: False
@@ -31,13 +31,13 @@ cache_data:
 
   # phys2: IntPhys2 directory holding <split>/metadata.csv.
   # physion_pp: output of preprocess_physion.py, holding readout_data/ and test_data/.
-  #data_root: /courses/CS7170.202710/students/de.t/data/processed_physion_pp/processed_physion_pp_splits/part1
-  data_root: /courses/CS7170.202710/students/de.t/data/phys2
+  #data_root: ./data/processed_physion_pp
+  data_root: ./data/phys2
   # phys2 only: Main or Debug (HeldOut has no labels).
   split: Main
   # Caches are written to <output_root>/<cache folder>/<split>; the folder is
   # VideoMAEv2, VJEPA1, or <model>_<mode> for the DiTs.
-  output_root: /scratch/de.t/7170/cached_data/phys2/
+  output_root: ./cached_data/phys2/
 
   batch_size: 4
   num_workers: 2 # DataLoader workers that decode and preprocess videos
@@ -59,8 +59,8 @@ probe:
     # VideoMAEv2, VJEPA1. Each run searches its root for its cache folder by name
     # (VideoMAEv2, VJEPA1, or <model>_<mode> for the DiTs) at any depth; the name
     # must be unique under the root.
-    physion_root: /scratch/de.t/7170/cached_data/physion_pp/ # physion_pp only: root of the caches for physion_pp dataset
-    phys2_root: /scratch/de.t/7170/cached_data/phys2/ # phys2 only: root of the caches for phys2 dataset
+    physion_root: ./cached_data/physion_pp/ # physion_pp only: root of the caches for physion_pp dataset
+    phys2_root: ./cached_data/phys2/ # phys2 only: root of the caches for phys2 dataset
     intphy2_metadata_path: null
     # ---- DiT only (ignored by videomae / vjepa1): with the DiT models of selected_model,
     # the <model>_<mode> caches to probe.
@@ -68,7 +68,7 @@ probe:
     # fw_noised caches written per seed (<model>_fw_noised/<seed>/<split>, a gaussian_seed list in cache_data):
     # the seed folder to probe; null works only when there is a single seed folder. Results files get a _seed<seed> suffix.
     fw_seed: null
-    result_output_root: /home/de.t/7170_code/probe_results/
+    result_output_root: ./probe_results/
     cv_folds: 4 # number of cross-validation folds to be used only with phys2 dataset
     cv_seed: 42 # seed for the phys2 cross-validation folds and the validation split (both datasets)
   train:
@@ -195,9 +195,9 @@ DiT:
     noise_modes: ['inv_noised', 'fw_noised'] # can take values 'inv_noised' or 'fw_noised'
     dataset : 'physion_pp' # can take values 'physion_pp' or 'phys2'
 
-    data_root: /courses/CS7170.202710/students/de.t/data/processed_physion_pp/processed_physion_pp_splits/part1
-    output_root: /courses/CS7170.202710/students/de.t/code/cached_data/physion_pp/
-    null_text_embedding_path: /courses/CS7170.202710/students/de.t/code/models/cvx/null_text_embedding.pt
+    data_root: ./data/processed_physion_pp
+    output_root: ./cached_data/physion_pp/
+    null_text_embedding_path: ./models/DiTs/null_text_embedding.pt
 
     batch_size: 1
     num_gpus: null # null = all visible GPUs (see CUDA_VISIBLE_DEVICES); 1 = single GPU
@@ -237,12 +237,12 @@ DiT:
       # Holds one <model>_fw_noised/<seed> cache per noise seed (cache_data.py
       # with a list of gaussian_seed). Set to cache_data.output_root or directly
       # to one model's <model>_fw_noised folder.
-      train_root: /scratch/de.t/7170/cached_data/phys2/DiTs/fw_noised_seeds/
+      train_root: ./cached_data/phys2/DiTs/fw_noised_seeds/
       # Seeds to probe; null uses every numeric seed folder under that model's
       # cache.
       seeds: null
-      intphy2_metadata_path: /scratch/de.t/7170/cached_data/phys2/DiTs/metadata.csv
-      result_output_root: /home/de.t/7170_code/probe_results/fw_noised_seeds/
+      intphy2_metadata_path: ./cached_data/phys2/DiTs/metadata.csv
+      result_output_root: ./probe_results/fw_noised_seeds/
       cv_folds: 4 # scene-grouped cross-validation folds, shared by every seed
       cv_seed: 42 # seed for the cross-validation folds and the early-stopping validation split
     train:
@@ -273,7 +273,7 @@ videomae:
     # VideoREPA's frozen teacher: VideoMAEv2 ViT-B distilled from the
     # K710-fine-tuned ViT-g (VideoMAEv2 MODEL_ZOO.md, "Distillation"):
     # https://huggingface.co/OpenGVLab/VideoMAE2/resolve/main/distill/vit_b_k710_dl_from_giant.pth
-    checkpoint_path: /courses/CS7170.202710/students/de.t/code/models/vit_b_k710_dl_from_giant.pth
+    checkpoint_path: ./checkpoints/vit_b_k710_dl_from_giant.pth
     # vit_base (12 blocks, hidden 768) for the checkpoint above.
     arch: vit_base
     # The checkpoint is float32. Falls back to float32 on CPU.
@@ -330,7 +330,7 @@ vjepa1:
     #   https://dl.fbaipublicfiles.com/jepa/vitl16/vitl16.pth.tar          (arch: vit_large, 224 px)
     #   https://dl.fbaipublicfiles.com/jepa/vith16/vith16.pth.tar          (arch: vit_huge,  224 px)
     #   https://dl.fbaipublicfiles.com/jepa/vith16-384/vith16-384.pth.tar  (arch: vit_huge,  384 px)
-    checkpoint_path: /courses/CS7170.202710/students/de.t/code/models/vitl16.pth.tar
+    checkpoint_path: ./checkpoints/vitl16.pth.tar
     # vit_large (24 blocks, hidden 1024) or vit_huge (32 blocks, hidden 1280).
     arch: vit_large
     # Encoder weights inside the checkpoint. The jepa evals use the EMA

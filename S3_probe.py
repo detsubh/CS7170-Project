@@ -1,84 +1,14 @@
 #!/usr/bin/env python3
 
 """
-Train linear probes that predict possible (1) vs. impossible (0) videos from
-the pooled activations cached by cache_data.py (format in data.py), for the
-model(s) selected in args.yaml (selected_model: DiT, CogVideoX-2b,
-Video-repa-2b, videomae, vjepa1, or a list, probed in turn). Settings: the
-probe section of args.yaml, deep-merged with the selected model's own probe
-section, if any (config.py).
+Train and evaluate linear probes that classify videos as possible or
+impossible, using the activations cached by S2_cache_data.py.
 
-Caches probed per model:
-    DiT       every (model, mode) pair of the DiT models of selected_model
-              (DiT itself: all of them) x probe.data.noise_modes, from
-              its <model>_<mode> cache; one probe per (noise level, layer,
-              pooling). spatial_mean (3, 1920) is flattened to (5760,).
-              fw_noised caches built with a gaussian_seed list hold one cache
-              per seed, <model>_fw_noised/<seed>/<split>: the seed folder
-              probe.data.fw_seed names is probed (it may be omitted when
-              there is only one), and its results files end in _seed<seed>.
-    videomae  the VideoMAEv2 cache; one probe per (layer, pooling).
-              spatial_mean (3, 768) is flattened to (2304,).
-    vjepa1    the VJEPA1 cache; one probe per (layer, pooling). spatial_mean
-              (2, 1024) is flattened to (2048,).
-With standardize (default True), features use the train set's mean and std.
+One probe is trained per layer and pooling (and noise level for DiTs): grouped
+cross-validation on IntPhys2, train/test splits on Physion++. Writes metrics
+CSVs, plus relative surprise for IntPhys2.
 
-Datasets: probe.data.dataset is one dataset or a list; each is probed in
-turn, with the settings below. A dataset's root may hold the caches of every
-model (e.g. DiTs/<model>_<mode>, VideoMAEv2, VJEPA1): each run's cache folder
-is searched under it by name (the root itself, a direct subfolder, or a
-unique folder at any depth); train_root / test_root, if set, serve a
-dataset without its own root. A failing (model, dataset, cache) run is logged, the others still run,
-and the script exits with an error listing the failures.
-    phys2       phys2_root: <cache>/Main, cv_folds-fold (default 4)
-                cross-validation grouped by scene (data.kfold_by_scene,
-                shuffled with cv_seed). With intphy2_metadata_path set,
-                videos come from that shared metadata.csv instead of each
-                cache's Main/metadata.csv.
-    physion_pp  physion_root: train on <cache>/readout_data, test on
-                <cache>/test_data; a single fold.
-
-Early stopping (patience, metric, tolerance, select_best, val_fraction):
-with patience set, each epoch scores metric on a monitored set, and training
-stops after patience epochs without improvement (> tolerance) or after
-epochs; select_best restores the best epoch's weights. The monitored set
-is a validation set (val_<name>) of val_fraction of the training scenes,
-per condition, chosen with cv_seed (data.split_by_scene), and is not
-trained on:
-    phys2       each fold's training scenes.
-    physion_pp  readout_data's scenes (scenario_subfolder); test_data is
-                only scored.
-With patience null, probes train for epochs epochs with no validation set.
-
-Metrics (probe.metrics: accuracy, precision, recall, f1, auroc; the first
-three macro-averaged) and cross-entropy are computed per fold on train,
-validation, and test sets, and on test per condition (category for
-Physion++).
-
-Output, one CSV per cache: <result_output_root>/<dataset>/
-probe_metrics_<cache folder>.csv (<model>_<mode> for the DiTs, VideoMAEv2,
-VJEPA1), one row per probe, metrics averaged over folds (*_std = population
-std over folds), plus num_train/val/test, epochs_trained, best_epoch, and
-the early-stopping settings. A row is appended when all its folds finish;
-with overwrite False, finished probes are skipped, so an interrupted run
-resumes (same cv_folds, cv_seed, early stopping).
-
-Relative surprise (phys2 only): each IntPhys2 SceneIndex has two pairs of
-videos (<k>_Possible / <k>_Impossible, k = 1, 2). A held-out video's
-surprise is z = logit_impossible - logit_possible. Per pair, relative
-surprise = z(impossible) - z(possible) (rel_surprise_logit) and
-sigmoid(z_imp) - sigmoid(z_pos) (rel_surprise_sigmoid, in [-1, 1]); positive
-means the impossible video is more surprising. A scene's value is the mean
-over its pairs. Written next to the metrics file:
-    relative_surprise_<cache folder>.csv         per probe: mean over each
-        fold's scenes, then over folds (*_std), overall and per condition;
-        num_scenes = SceneIndex scored.
-    relative_surprise_scenes_<cache folder>.csv  per probe and SceneIndex:
-        fold, scene, condition, num_pairs, relative surprise.
-Surprise rows are written just before the probe's metrics row; on resume,
-those of probes missing from the metrics file are dropped.
-
-    python probe.py
+    python S3_probe.py
 """
 
 import importlib
@@ -142,7 +72,7 @@ PHYS2 = "phys2"
 PHYSION_PP = "physion_pp"
 DATASETS = (PHYS2, PHYSION_PP)
 
-# Split directories of each dataset's cache (see cache_data.py).
+# Split directories of each dataset's cache (see S2_cache_data.py).
 PHYS2_SPLIT = "Main"
 
 # probe.data key of the shared IntPhys2 metadata.csv used for every
@@ -158,7 +88,7 @@ FW_MODE = "fw_noised"
 MODE_NOISING = {FW_MODE: "forward", "inv_noised": "inverse"}
 
 # probe.data key choosing the seed folder of a multi-seed fw_noised cache
-# (<model>_fw_noised/<seed>/<split>, cache_data.py with a gaussian_seed list).
+# (<model>_fw_noised/<seed>/<split>, S2_cache_data.py with a gaussian_seed list).
 FW_SEED_KEY = "fw_seed"
 
 DEFAULT_CV_FOLDS = 4
@@ -354,7 +284,7 @@ def load_probe_config(
 ) -> Dict[str, Any]:
     """
     A probe section of args.yaml for one model family (the common probe
-    section deep-merged with <family>.probe; seed_probe_DiT.py reads
+    section deep-merged with <family>.probe; S4_seed_probe_DiT.py reads
     DiT.seed_probe) as one dict: its data and train keys plus metrics,
     validated, with optimizer and metrics in canonical form. datasets is
     the list of datasets to probe (data.dataset, one or a list); dataset_config
@@ -554,7 +484,7 @@ def run_config(config: Dict[str, Any], model: str, mode: Optional[str]) -> Dict[
 
 def cache_folder_name(config: Dict[str, Any]) -> str:
     """
-    The folder cache_data.py writes: <model>_<mode> for a DiT, the model
+    The folder S2_cache_data.py writes: <model>_<mode> for a DiT, the model
     name (VideoMAEv2, VJEPA1) for an encoder.
     """
     if config.get("mode") is None:
@@ -695,7 +625,7 @@ def cache_seed_of(cache_root: Path, config: Dict[str, Any]) -> Optional[int]:
 
 
 def intphys2_label(video_type: str) -> int:
-    """1 for a <k>_Possible type, 0 for <k>_Impossible (as cache_data.py)."""
+    """1 for a <k>_Possible type, 0 for <k>_Impossible (as S2_cache_data.py)."""
     outcome = str(video_type).split("_", 1)[-1].strip().lower()
 
     if outcome not in INTPHYS2_LABELS:
@@ -764,7 +694,7 @@ def load_intphys2_metadata(
         raise FileNotFoundError(
             f"{len(missing)} of {len(df)} videos listed in {metadata_path} have no "
             f"cache file in {split_dir}, e.g. {missing[0]}; cache them with "
-            "cache_data.py (it skips videos already cached)."
+            "S2_cache_data.py (it skips videos already cached)."
         )
 
     return df, cache_config
@@ -1080,7 +1010,7 @@ def prepare_results(
         ):
             raise ValueError(
                 f"{results_path} was written with a different {column} (now "
-                f"{value}) or by an older probe.py; set overwrite: True to "
+                f"{value}) or by an older S3_probe.py; set overwrite: True to "
                 "start it over."
             )
 
@@ -1094,7 +1024,7 @@ def prepare_results(
         if missing:
             raise ValueError(
                 f"{len(missing)} probes in {results_path} have no rows in {path} "
-                "(results from an older probe.py?); set overwrite: True to start "
+                "(results from an older S3_probe.py?); set overwrite: True to start "
                 "them over."
             )
 

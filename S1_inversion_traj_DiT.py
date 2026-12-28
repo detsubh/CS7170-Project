@@ -1,46 +1,15 @@
 #!/usr/bin/env python3
 
 """
-Trajectory accuracy of DDIM inversion methods for CogVideoX. Mode is set by
-`mode` in the `DiT.recon` section of the root args.yaml:
+Measure the accuracy of DDIM inversion methods for CogVideoX.
 
-true_traj
-    Reference trajectory per video (paired with its caption by index): naive
-    DDIM inversion (z_t ~ z_{t-1}, as in diffusion.add_inverse_DDIM_noise)
-    over every training timestep, t = 0 to 999 (1000 states). Saved to
-    <true_trajectory_save_path>/<video_id>.pt.
+The mode in DiT.recon (args.yaml) selects:
+    true_traj    save a fine-grained reference inversion trajectory per video.
+    approx_traj  compare faster methods (Gaussian, Euler, Heun, fixed-point,
+                 IFE) against the reference, optionally scoring the
+                 reconstructed videos by PSNR.
 
-approx_traj
-    Runs each method with approx_trajectory_steps steps on a grid from t = 0
-    to 999 (all timesteps in the reference), matches states by timestep, and
-    records the relative error ||z_t - z_t_ref|| / ||z_t_ref|| at every grid
-    timestep after t = 0. Methods:
-        gaussian       z_t = sqrt(abar_t) x_0 + sqrt(1 - abar_t) eps, one
-                       fixed-seed eps for all t (0 NFE).
-        euler          naive DDIM inversion on the coarse grid (1 NFE/step).
-        heun           naive predictor, corrector at the predicted latent
-                       with the next timestep label; the two eps are
-                       averaged and the step redone. No corrector on the
-                       last step (2K - 1 NFE).
-        fixed_point_J  J fixed-point iterations per step solving the exact
-                       inverse of the forward DDIM step (J NFE/step).
-        ife            Iteration-Free Fixed-Point Estimator (Chen et al.,
-                       arXiv 2512.08547): network input estimated from the
-                       previous step's x_0 (1 NFE/step).
-    With reconstruct_videos, each method's terminal latent is denoised with
-    DDIM on the reversed grid (CFG 1.0), decoded, and scored by PSNR against
-    the input video; a `reference` row starts from the reference's terminal
-    noise and a `vae_only` row gives the VAE ceiling.
-    Results: <approx_trajectory_save_path>/trajectory_errors_K<K>.csv.
-
-Conventions: latents are float32 (only the Transformer input uses the model
-dtype); a_t = sqrt(abar_t), s_t = sqrt(1 - abar_t) from the scheduler's
-alphas_cumprod (a_999 = 0). "Naive" steps feed the current latent with the
-*target* timestep label and read the output with the current level's
-coefficients; fixed-point, IFE, and sampling use the matching label. DDIM
-sampling is the eta = 0 step on an explicit (non-uniform) grid. CFG is 1.0.
-
-    python recon.py
+    python S1_inversion_traj_DiT.py
 """
 
 import csv

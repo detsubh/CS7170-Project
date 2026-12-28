@@ -1,26 +1,13 @@
 #!/usr/bin/env python3
 
 """
-Paired surprise from linear-probe scores. The generative models cannot predict
-future frames, so a video's surprise is read off the possible-vs-impossible
-probe (following Esmati et al.):
+Compute paired surprise from linear-probe scores.
 
-    surprise = logit(impossible) - logit(possible) = -score
+surprise = logit(impossible) - logit(possible). Within each matched group
+(default: SceneIndex), impossible and possible videos are compared, and a pair
+is correct when the impossible one is more surprising.
 
-where score = logits[:, 1] - logits[:, 0] is the margin gaussian_probe.py uses
-for ROC AUC.
-
-Within each matched group (pair_by, default SceneIndex), every (impossible,
-possible) pair is compared; a pair is correct when surprise(impossible) >
-surprise(possible) (ties 0.5). pair_accuracy averages over all pairs;
-group_accuracy compares each group's mean surprise of impossible vs possible
-videos. Groups lacking either label are skipped and counted; if most are
-skipped, try pair_by="scene" (pools the 0, 0_1, 0_2 regenerations).
-
-gaussian_probe.evaluate writes probe_scores.csv and calls paired_surprise to
-write probe_surprise.csv. To regroup without re-running eval:
-
-    python surprise.py probes/probe_scores.csv --pair_by scene
+    python -m models.DiTs.surprise probe_scores.csv --pair_by scene
 """
 
 import argparse

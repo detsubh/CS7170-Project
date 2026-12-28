@@ -2,16 +2,12 @@
 
 """
 Minimal inference-only VideoMAEv2 ViT encoder that loads the released
-checkpoints (parameter names match). Dropout, drop path, cosine attention,
-and the classification head are omitted; forward returns the last block's
-output without a final norm.
+checkpoints. Training-only layers and the classification head are omitted, and
+the last block's output is returned without a final norm.
 
 Adapted from OpenGVLab/VideoMAEv2 models/modeling_finetune.py (MIT License,
 Copyright (c) 2023 OpenGVLab) and VideoREPA's copy of it
 (finetune/models/cogvideox_t2v_align/models/ssl/VideoMAEv2.py).
-
-Position embeddings are the fixed sinusoidal table for 8 x 14 x 14 tokens;
-other token grids are resized (bicubic over rows/cols, trilinear over time).
 """
 
 from functools import partial

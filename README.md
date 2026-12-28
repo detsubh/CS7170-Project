@@ -1,4 +1,4 @@
-# Effectiveness of Representation Alignment for Improving Physics in Video Generative Models
+# Does Representation Alignment Make Video Diffusion Models Understand Intuitive Physics Better?
 
 Code for a CS7170 course project. It asks how much intuitive physics is already
 encoded in the internal representations of a text-to-video diffusion transformer, and
@@ -6,7 +6,7 @@ whether representation alignment (VideoREPA) improves it.
 
 Linear probes are trained on frozen activations to classify videos as physically
 possible or impossible, on [IntPhys2](https://github.com/facebookresearch/IntPhys2)
-(`Main` split, scene-grouped cross-validation) and Physion++ (readout set for training,
+(`Main` split, scene-grouped cross-validation) and [Physion++](https://dingmyu.github.io/physion_v2/) (readout set for training,
 official test set for testing). The feature extractors compared:
 
 | `selected_model` | Model | Code | Features |
@@ -17,22 +17,23 @@ official test set for testing). The feature extractors compared:
 
 Each file's docstring describes what it does; this README covers setup and the order in
 which to run things. Every experiment has two stages: **cache activations**
-(`cache_data.py`), then **run the probes** on the cache (`probe.py`). Both scripts serve
+(`S2_cache_data.py`), then **run the probes** on the cache (`S3_probe.py`). Both scripts serve
 every model: the one they run is chosen in `args.yaml`.
 
 ## Layout
 
 ```
-args.yaml              all settings (see below)
-config.py              reads args.yaml and merges a model's settings over the common ones
-cache_data.py          stage 1: cache pooled activations, for the selected model(s)
-probe.py               stage 2: train and evaluate the linear probes
-data.py                cache format: keys, metadata, scene-grouped splits
-preprocess_physion.py  convert the raw Physion++ download
-plots.py               figures and LaTeX tables from the probe CSVs
-models/DiTs/           CogVideoX pipeline, noising/inversion, seed_probe_DiT.py, inference, reconstruction
-models/videomae/       VideoMAEv2 encoder (vendored in videomaev2_vit.py), preprocessing, activation hooks
-models/vjepa1/         V-JEPA encoder (vendored in core/), preprocessing, activation hooks
+args.yaml                  all settings (see below)
+config.py                  reads args.yaml and merges a model's settings over the common ones
+data.py                    cache format: keys, metadata, scene-grouped splits
+preprocess_physion.py      convert the raw Physion++ download
+S1_inversion_traj_DiT.py   DDIM inversion accuracy and reconstruction (DiT)
+S2_cache_data.py           stage 1: cache pooled activations, for the selected model(s)
+S3_probe.py                stage 2: train and evaluate the linear probes
+S4_seed_probe_DiT.py       same-seed vs cross-seed probing (DiT)
+models/DiTs/               CogVideoX pipeline, noising/inversion, activations, inference
+models/videomae/           VideoMAEv2 encoder (vendored in videomaev2_vit.py), preprocessing, activation hooks
+models/vjepa1/             V-JEPA encoder (vendored in core/), preprocessing, activation hooks
 ```
 
 ## Setup
@@ -41,7 +42,7 @@ models/vjepa1/         V-JEPA encoder (vendored in core/), preprocessing, activa
 python -m venv .venv
 # Windows: .venv\Scripts\activate    Linux/macOS: source .venv/bin/activate
 pip install -r requirements.txt
-pip install pandas tqdm scikit-learn matplotlib openpyxl   # probing, plots, tables
+pip install pandas tqdm scikit-learn matplotlib openpyxl   # probing, figures, tables
 ```
 
 A CUDA GPU is needed in practice. Run every script **from the repository root**: the
@@ -50,18 +51,19 @@ code imports `config`, `data` and the `models.*` packages from there. The script
 
 ### Settings: `args.yaml`
 
-All settings live in the single `args.yaml` at the root. The paths in it are examples
-from the course cluster and must be edited before running. It has three parts:
+All settings live in the single `args.yaml` at the root. The paths in it are relative
+placeholders (`./data`, `./cached_data`, `./checkpoints`, `./probe_results`): put your files
+there or edit the paths. It has three parts:
 
 | Part | Holds |
 | --- | --- |
-| `selected_model` | the models `cache_data.py` and `probe.py` run: `CogVideoX-2b`, `Video-repa-2b` (or `DiT` for both), `videomae` or `vjepa1`, or a list such as `[videomae, vjepa1, CogVideoX-2b]` to run them in turn |
+| `selected_model` | the models `S2_cache_data.py` and `S3_probe.py` run: `CogVideoX-2b`, `Video-repa-2b` (or `DiT` for both), `videomae` or `vjepa1`, or a list such as `[videomae, vjepa1, CogVideoX-2b]` to run them in turn |
 | common sections: `preprocess_physion`, `cache_data`, `probe` | the settings shared by every model (dataset, data and cache paths, pooling, probe training, metrics) |
 | model sections: `DiT`, `videomae`, `vjepa1` | each model's own sections (`DiT`: `inference`, `get_activations`, `recon`, `seed_probe`; encoders: `model`, `get_activations`) plus, under a common section's name, only the values that differ for that model |
 
 A model's `cache_data` and `probe` blocks are deep-merged over the common ones, with the
 model's values winning. For example, `videomae.cache_data` only sets
-`spatial_pooling_stride: 8`, and `vjepa1.probe.train` only sets `num_workers: 1`.
+`spatial_pooling_stride: 8`.
 `DiT.seed_probe` is the exception: it stands alone and is not merged with `probe`.
 
 ### Models and checkpoints
@@ -78,31 +80,32 @@ model's values winning. For example, `videomae.cache_data` only sets
   PyTorch checkpoint, not an archive; don't extract it). `arch` and `resolution` must
   match the checkpoint (`vit_large`/224 for `vitl16`).
   ```bash
-  wget https://dl.fbaipublicfiles.com/jepa/vitl16/vitl16.pth.tar
+  wget -P checkpoints https://dl.fbaipublicfiles.com/jepa/vitl16/vitl16.pth.tar
   ```
 - **VideoMAEv2:** the distilled ViT-B that VideoREPA aligns to. Set
   `videomae.model.checkpoint_path`. The encoder is vendored in `videomaev2_vit.py`.
   Note that this checkpoint was fine-tuned with Kinetics-710 labels, so it is not purely
   self-supervised.
   ```bash
-  wget https://huggingface.co/OpenGVLab/VideoMAE2/resolve/main/distill/vit_b_k710_dl_from_giant.pth
+  wget -P checkpoints https://huggingface.co/OpenGVLab/VideoMAE2/resolve/main/distill/vit_b_k710_dl_from_giant.pth
   ```
 
 ### Data
 
 - **IntPhys2** (CC BY-NC 4.0; accept the terms on Hugging Face and run `hf auth login`):
   ```bash
-  hf download facebook/IntPhys2 --repo-type dataset --include "Main/*" --include "Debug/*" --local-dir <data_root>
+  hf download facebook/IntPhys2 --repo-type dataset --include "Main/*" --include "Debug/*" --local-dir ./data/phys2
   ```
   `Main` has 1012 labelled videos; `Debug` has 60 and is useful for a quick check.
 - **Physion++:** download `readout_data.zip` and `test_data.zip` from
-  `https://physion-v2.s3.amazonaws.com/` and unzip them. Set the `preprocess_physion`
-  section of `args.yaml`, then:
+  `https://physion-v2.s3.amazonaws.com/` and unzip them into `./data/readout_data_physion`
+  and `./data/test_data_physion` (or set your own paths in the `preprocess_physion`
+  section of `args.yaml`), then:
   ```bash
   python preprocess_physion.py
   ```
   It writes one folder per category with the videos and a `metadata.csv`; point
-  `cache_data.data_root` at its output.
+  `cache_data.data_root` at its output (`./data/processed_physion_pp`).
 
 ## Stage 1: cache activations
 
@@ -116,7 +119,7 @@ Set `selected_model`, then the `cache_data` settings: `dataset` (`phys2` or
 differs. Then:
 
 ```bash
-python cache_data.py
+python S2_cache_data.py
 ```
 
 Each block output is pooled on the GPU, with both poolings by default:
@@ -140,7 +143,7 @@ Every combination of the DiT models in `selected_model` and the modes in
 `DiT.cache_data.noise_modes` is cached:
 
 - `fw_noised`: Gaussian forward noising at `noise_timesteps`. With a list of
-  `gaussian_seed` values it writes one cache per seed (needed for `seed_probe_DiT.py`).
+  `gaussian_seed` values it writes one cache per seed (needed for `S4_seed_probe_DiT.py`).
 - `inv_noised`: DDIM inversion (IFE) at `noise_level_steps`.
 
 The empty-prompt T5 embedding is cached at `null_text_embedding_path`, so T5 is not
@@ -169,7 +172,7 @@ with every mode in `probe.data.noise_modes`, pick the DiT caches; the encoders i
 Then:
 
 ```bash
-python probe.py
+python S3_probe.py
 ```
 
 One linear probe is trained per (noise level, layer, pooling) for DiT caches, and per
@@ -198,15 +201,7 @@ multi-seed `fw_noised` caches, and it writes its CSVs and figures to its own
 `result_output_root`:
 
 ```bash
-python -m models.DiTs.seed_probe_DiT
-```
-
-## Stage 3: analysis and figures
-
-Edit the paths in the `args` dict of `main()` in `plots.py`, then run:
-
-```bash
-python plots.py     # figures and LaTeX tables from the probe CSVs
+python S4_seed_probe_DiT.py
 ```
 
 ## Extra: generation and noising experiments (DiT)
@@ -214,5 +209,5 @@ python plots.py     # figures and LaTeX tables from the probe CSVs
 ```bash
 python -m models.DiTs.inference          # text-to-video from DiT.inference.prompt
 python -m models.DiTs.get_activations --video_path ./clip.mp4
-python -m models.DiTs.reconstruct_DiT    # DDIM inversion trajectory accuracy and reconstruction (DiT.recon)
+python S1_inversion_traj_DiT.py          # DDIM inversion trajectory accuracy and reconstruction (DiT.recon)
 ```

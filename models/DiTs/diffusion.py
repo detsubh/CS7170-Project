@@ -1,15 +1,10 @@
 #!/usr/bin/env python3
 
 """
-CogVideoX diffusion helpers: VAE encode/decode, forward noising (Gaussian or
-DDIM inversion), DDIM denoising, noise-level statistics, and Transformer
-conditioning inputs. They use the pipeline's own VAE, scheduler, and text
-encoder.
+CogVideoX diffusion helpers: VAE encoding/decoding, forward noising (Gaussian
+or DDIM inversion), DDIM denoising, noise statistics and Transformer inputs.
 
-Latents between noising and denoising stay float32; only the Transformer
-input is cast to the model dtype. DDIM inversion and denoising share one
-timestep grid (see get_ddim_step_size), so each inversion step mirrors a
-denoising step.
+Latents stay float32; only the Transformer input is cast to the model dtype.
 """
 
 import math
