@@ -88,6 +88,7 @@
   </script>
 
   <style>
+    html { zoom: 0.85; } /* overall page scale: lower is smaller */
     .method-table td, .method-table th { vertical-align: middle; }
     .stage-box { border-left: 4px solid #2563eb; padding-left: 1rem; margin-bottom: 1.25rem; }
     .result-block { margin-top: 2.5rem; }
@@ -215,6 +216,20 @@
     </div>
   </section>
 
+  <!-- Overview diagram -->
+  <section class="section pt-0">
+    <div class="container is-max-desktop">
+      <figure class="image">
+        <img src="static/images/diagram.svg" alt="Animated overview diagram of the method">
+        <figcaption class="has-text-centered mt-3">
+          Video generative models and self-supervised encoders are linear probed for concepts of
+          intuitive physics. Both noising methods viz. forward diffusion sampling and DDIM inversion
+          are used to obtain representations from generative models.
+        </figcaption>
+      </figure>
+    </div>
+  </section>
+
   <!-- Abstract -->
   <section class="section hero is-light">
     <div class="container is-max-desktop">
@@ -302,9 +317,10 @@
   <section class="section hero is-light">
     <div class="container is-max-desktop">
       <h2 class="title is-3 has-text-centered">Results</h2>
+      <h2 class="title is-4">How to probe your diffusion model?</h2>
       <!-- 1. Forward vs inverse noising -->
       <div class="result-block">
-        <h3 class="title is-4">Forward vs. inverse noising</h3>
+        <h3 class="title is-5">Forward vs. inverse noising</h3>
         <div class="content has-text-justified">
           <p>
             A diffusion transformer must see a real video at some noise level before it can be
@@ -359,7 +375,7 @@
 
       <!-- 2. Temporal vs collapsed features -->
       <div class="result-block">
-        <h3 class="title is-4">Temporal vs. collapsed features</h3>
+        <h3 class="title is-5">Temporal vs. collapsed features</h3>
         <div class="content has-text-justified">
           <p>
             <em>Collapsed</em> features average all tokens of a block into one vector.
@@ -481,6 +497,18 @@
           sensitivity to the seed.
         </div>
       </div>
+    </div>
+  </section>
+
+  <!-- Acknowledgement -->
+  <section class="section" id="Acknowledgement">
+    <div class="container is-max-desktop content">
+      <h2 class="title">Acknowledgement</h2>
+      <p>
+        This research was part of an AI seminar course. We thank
+        <a href="https://ltorresa.github.io/home.html" target="_blank">Lorenzo Torresani</a>
+        for his suggestions and feedback on this work.
+      </p>
     </div>
   </section>
 

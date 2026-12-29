@@ -133,6 +133,20 @@ $(document).ready(function() {
 
 	// Initialize all div with carousel class
     var carousels = bulmaCarousel.attach('.carousel', options);
+
+	// Autoplay only while a carousel is on screen, and go back to its first
+	// (default) slide once it has been scrolled away
+	carousels.forEach(function(carousel) {
+		new IntersectionObserver(function(entries) {
+			if (entries[entries.length - 1].isIntersecting) {
+				carousel._autoplay.start();
+			} else {
+				carousel._autoplay.stop();
+				carousel.state.next = 0;
+				carousel.show();
+			}
+		}, { threshold: 0.25 }).observe(carousel.element);
+	});
 	
     bulmaSlider.attach();
     
